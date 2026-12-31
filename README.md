@@ -1,5 +1,9 @@
 # `java_classfile`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/java-classfile@v0.1.0 --name java_classfile` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` parser, bytecode disassembler, descriptor/generic signature parser, and round-trip writer for JVM `.class` files (**JVMS Java SE 21**, classfile versions `45..=69`).
 
 - **100% Pure:** `caps: []`, `0 unsafe`, zero external dependencies (Blood `std` only), zero disk or network I/O.
@@ -111,6 +115,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cafebabe` 0.9.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`6196389301267667292`), ABBA interleaving, and `5×` liveness gates. Full harness and all 116 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 115-java-classfile Benchmark Workload (JVM `.class` Parsing & Bytecode Disassembly)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.286 ms/call | 0.723 ms/call | **Blood 2.53× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1952 KiB | 2540 KiB | -23% |
+| **Native ELF binary** (stripped release) | 291.2 KiB | 495.7 KiB | -41% |
+| **Release build time** (cold) | 3.1s | 6.1s | 2.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.533 ms/call | 0.732 ms/call | **Blood 1.37× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 169.1 KiB / **49.4 KiB** | 198.8 KiB / 60.4 KiB | -18% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 105.9 KiB / **34.6 KiB** | 128.2 KiB / 45.8 KiB | -24% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0` (1.56s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.53× faster natively** (`0.286 ms` vs `0.723 ms`) and **Blood is 1.37× faster in WASM32** (-24% `Oz` gz), with `0 unsafe`, `caps: []`, -41% native ELF, and -23% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
