@@ -1,0 +1,444 @@
+/// Top-level JVM `.class` parser (`ClassFile`, `FieldInfo`, `MethodInfo`, `ParseOptions`,
+/// `parse_class`, `parse_class_with_options`) with full JVMS SE 21 format validation.
+namespace java_classfile
+
+/// Field declaration inside a classfile (JVMS §4.5 `field_info`).
+@derive(Eq, Show)
+pub struct FieldInfo {
+    pub access_flags: AccessFlags,
+    pub name_index: u16,
+    pub descriptor_index: u16,
+    pub attributes: Vec<Attribute>,
+}
+
+/// Method declaration inside a classfile (JVMS §4.6 `method_info`).
+@derive(Eq, Show)
+pub struct MethodInfo {
+    pub access_flags: AccessFlags,
+    pub name_index: u16,
+    pub descriptor_index: u16,
+    pub attributes: Vec<Attribute>,
+}
+
+/// Parsed JVM `.class` file (JVMS §4.1 `ClassFile`).
+@derive(Eq, Show)
+pub struct ClassFile {
+    pub minor_version: u16,
+    pub major_version: u16,
+    pub constant_pool: ConstantPool,
+    pub access_flags: AccessFlags,
+    pub this_class: u16,
+    /// `0` for `java/lang/Object` and `module-info` classes.
+    pub super_class: u16,
+    pub interfaces: Vec<u16>,
+    pub fields: Vec<FieldInfo>,
+    pub methods: Vec<MethodInfo>,
+    pub attributes: Vec<Attribute>,
+}
+
+/// Configuration knobs for `parse_class_with_options`.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Whether to disassemble bytecode and validate jumps for every `Code` attribute (default `true`).
+    pub parse_bytecode: bool = true,
+    /// Whether to enforce `MIN_MAJOR_VERSION..=MAX_MAJOR_VERSION` (`45..=69`, default `true`).
+    pub check_version: bool = true,
+}
+
+/// Default `ParseOptions`: disassembles bytecode and checks major version `45..=69`.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions { parse_bytecode: true, check_version: true }
+}
+
+// --- Convenience accessors on ClassFile ---
+
+/// Resolve `this_class` binary name as an owned `str`.
+pub fn ClassFile.this_class_name(cf: ClassFile, raw_file: [u8]) -> str fails { ParseError } {
+    cf.constant_pool.class_name(cf.this_class, raw_file)?
+}
+
+/// Resolve optional `super_class` binary name (`super_class == 0` -> `.None`).
+pub fn ClassFile.super_class_name(cf: ClassFile, raw_file: [u8]) -> Option<str> fails { ParseError } {
+    cf.constant_pool.class_name_opt(cf.super_class, raw_file)?
+}
+
+/// Resolve `FieldInfo` name as an owned `str`.
+pub fn ClassFile.field_name(cf: ClassFile, f: FieldInfo, raw_file: [u8]) -> str fails { ParseError } {
+    cf.constant_pool.utf8_str(f.name_index, raw_file)?
+}
+
+/// Resolve `FieldInfo` descriptor as an owned `str`.
+pub fn ClassFile.field_descriptor(cf: ClassFile, f: FieldInfo, raw_file: [u8]) -> str fails { ParseError } {
+    cf.constant_pool.utf8_str(f.descriptor_index, raw_file)?
+}
+
+/// Resolve `MethodInfo` name as an owned `str`.
+pub fn ClassFile.method_name(cf: ClassFile, m: MethodInfo, raw_file: [u8]) -> str fails { ParseError } {
+    cf.constant_pool.utf8_str(m.name_index, raw_file)?
+}
+
+/// Resolve `MethodInfo` descriptor as an owned `str`.
+pub fn ClassFile.method_descriptor(cf: ClassFile, m: MethodInfo, raw_file: [u8]) -> str fails { ParseError } {
+    cf.constant_pool.utf8_str(m.descriptor_index, raw_file)?
+}
+
+// --- Duplicate detection helpers (0-alloc for <= 32 members, O(n log n) HashDoS-free for > 32) ---
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let m: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < m {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i = i + 1u64
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+priv fn same_utf8_pair(
+    cp: ConstantPool,
+    data: [u8],
+    n1: u16,
+    d1: u16,
+    n2: u16,
+    d2: u16,
+) -> bool fails { ParseError } {
+    if n1 == n2 && d1 == d2 {
+        return true
+    }
+    let nb1: [u8] = cp.utf8_bytes(n1, data)?
+    let nb2: [u8] = cp.utf8_bytes(n2, data)?
+    if nb1.len() != nb2.len() || !std.bytes.eq(nb1, nb2) {
+        return false
+    }
+    let db1: [u8] = cp.utf8_bytes(d1, data)?
+    let db2: [u8] = cp.utf8_bytes(d2, data)?
+    db1.len() == db2.len() && std.bytes.eq(db1, db2)
+}
+
+priv fn check_no_dup_fields(fields: Vec<FieldInfo>, cp: ConstantPool, data: [u8]) fails { ParseError } {
+    let n: u64 = fields.len()
+    if n <= 1u64 {
+        return
+    }
+    if n <= 32u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let fn_i: u16 = fields[i].name_index
+            let fd_i: u16 = fields[i].descriptor_index
+            let j: u64 = 0u64
+            while j < i {
+                if same_utf8_pair(cp, data, fn_i, fd_i, fields[j].name_index, fields[j].descriptor_index)? {
+                    fail .DuplicateField { index: i.to_u16() }
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        return
+    }
+    // O(n log n) deterministic sort check (immune to HashDoS).
+    let order: Vec<u16> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        order.push(k.to_u16())
+        k = k + 1u64
+    }
+    order.sort_by { (a: u16, b: u16) -> Ordering =>
+        let fa: FieldInfo = fields[a.to_u64()]
+        let fb: FieldInfo = fields[b.to_u64()]
+        let na: [u8] = cp.utf8_bytes(fa.name_index, data) ?? []
+        let nb: [u8] = cp.utf8_bytes(fb.name_index, data) ?? []
+        let c1: Ordering = cmp_bytes_lex(na, nb)
+        if !(c1 is .Equal) {
+            c1
+        } else {
+            let da: [u8] = cp.utf8_bytes(fa.descriptor_index, data) ?? []
+            let db: [u8] = cp.utf8_bytes(fb.descriptor_index, data) ?? []
+            cmp_bytes_lex(da, db)
+        }
+    }
+    let idx: u64 = 1u64
+    while idx < n {
+        let prev: u64 = order[idx - 1u64].to_u64()
+        let curr: u64 = order[idx].to_u64()
+        if same_utf8_pair(
+            cp,
+            data,
+            fields[prev].name_index,
+            fields[prev].descriptor_index,
+            fields[curr].name_index,
+            fields[curr].descriptor_index,
+        )? {
+            fail .DuplicateField { index: curr.to_u16() }
+        }
+        idx = idx + 1u64
+    }
+}
+
+priv fn check_no_dup_methods(methods: Vec<MethodInfo>, cp: ConstantPool, data: [u8]) fails { ParseError } {
+    let n: u64 = methods.len()
+    if n <= 1u64 {
+        return
+    }
+    if n <= 32u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let mn_i: u16 = methods[i].name_index
+            let md_i: u16 = methods[i].descriptor_index
+            let j: u64 = 0u64
+            while j < i {
+                if same_utf8_pair(cp, data, mn_i, md_i, methods[j].name_index, methods[j].descriptor_index)? {
+                    fail .DuplicateMethod { index: i.to_u16() }
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        return
+    }
+    let order: Vec<u16> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        order.push(k.to_u16())
+        k = k + 1u64
+    }
+    order.sort_by { (a: u16, b: u16) -> Ordering =>
+        let ma: MethodInfo = methods[a.to_u64()]
+        let mb: MethodInfo = methods[b.to_u64()]
+        let na: [u8] = cp.utf8_bytes(ma.name_index, data) ?? []
+        let nb: [u8] = cp.utf8_bytes(mb.name_index, data) ?? []
+        let c1: Ordering = cmp_bytes_lex(na, nb)
+        if !(c1 is .Equal) {
+            c1
+        } else {
+            let da: [u8] = cp.utf8_bytes(ma.descriptor_index, data) ?? []
+            let db: [u8] = cp.utf8_bytes(mb.descriptor_index, data) ?? []
+            cmp_bytes_lex(da, db)
+        }
+    }
+    let idx: u64 = 1u64
+    while idx < n {
+        let prev: u64 = order[idx - 1u64].to_u64()
+        let curr: u64 = order[idx].to_u64()
+        if same_utf8_pair(
+            cp,
+            data,
+            methods[prev].name_index,
+            methods[prev].descriptor_index,
+            methods[curr].name_index,
+            methods[curr].descriptor_index,
+        )? {
+            fail .DuplicateMethod { index: curr.to_u16() }
+        }
+        idx = idx + 1u64
+    }
+}
+
+priv fn validate_bootstrap_methods(cp: ConstantPool, attributes: Vec<Attribute>) fails { ParseError } {
+    if !cp.has_dynamic {
+        return
+    }
+    let bsm_found: u64 = 0u64
+    let bsm_len: u64 = 0u64
+    for attr in attributes {
+        match attr.data {
+            .BootstrapMethods(list) => {
+                bsm_found = bsm_found + 1u64
+                bsm_len = list.len()
+            },
+            _ => (),
+        }
+    }
+    if bsm_found == 0u64 {
+        fail .MissingBootstrapMethods
+    }
+    if bsm_found > 1u64 {
+        fail .DuplicateBootstrapMethods
+    }
+    for entry in cp.entries {
+        match entry {
+            .Dynamic { bootstrap_method_attr_index, .. }
+            | .InvokeDynamic { bootstrap_method_attr_index, .. } => {
+                if bootstrap_method_attr_index.to_u64() >= bsm_len {
+                    fail .InvalidBootstrapMethodIndex {
+                        index: bootstrap_method_attr_index,
+                        count: bsm_len.to_u16(),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Parse a JVM `.class` binary slice with default options (disassembling bytecode and validating JVMS rules).
+pub fn parse_class(data: [u8]) -> ClassFile fails { ParseError } {
+    parse_class_with_options(data, ParseOptions.default())?
+}
+
+/// Parse a JVM `.class` binary slice with explicit `ParseOptions`.
+pub fn parse_class_with_options(data: [u8], opts: ParseOptions) -> ClassFile fails { ParseError } {
+    let r: Reader = Reader.new(data.len())
+    let magic: u32 = r.read_u32(data)?
+    if magic != CLASS_MAGIC {
+        fail .InvalidMagic { got: magic }
+    }
+    let minor_version: u16 = r.read_u16(data)?
+    let major_version: u16 = r.read_u16(data)?
+    if opts.check_version && (major_version < MIN_MAJOR_VERSION || major_version > MAX_MAJOR_VERSION) {
+        fail .UnsupportedVersion { major: major_version, minor: minor_version }
+    }
+
+    let cp: ConstantPool = parse_constant_pool(mut r, data, major_version)?
+
+    let raw_flags: u16 = r.read_u16(data)?
+    let access_flags: AccessFlags = AccessFlags.masked(raw_flags, CLASS_ACCESS_MASK)
+    let is_module: bool = access_flags.is_module()
+    if is_module {
+        if major_version < 53u16 || access_flags.bits != ACC_MODULE {
+            fail .InvalidAccessFlags { bits: access_flags.bits }
+        }
+    }
+
+    let this_class: u16 = r.read_u16(data)?
+    let this_b: [u8] = cp.class_name_bytes(this_class, data)?
+    if !is_class_name_bytes(this_b) {
+        fail .InvalidName { at: r.pos - 2u64 }
+    }
+
+    let super_class: u16 = r.read_u16(data)?
+    if super_class != 0u16 {
+        let super_b: [u8] = cp.class_name_bytes(super_class, data)?
+        if !is_class_name_bytes(super_b) {
+            fail .InvalidName { at: r.pos - 2u64 }
+        }
+    }
+
+    // Interfaces
+    let iface_count: u64 = r.read_u16(data)?.to_u64()
+    if iface_count > (r.remaining() >> 1u64) {
+        fail .Truncated { at: r.pos, needed: iface_count * 2u64, available: r.remaining() }
+    }
+    let interfaces: Vec<u16> = Vec.with_capacity(iface_count)
+    let i: u64 = 0u64
+    while i < iface_count {
+        let iface_idx: u16 = r.read_u16(data)?
+        let iface_b: [u8] = cp.class_name_bytes(iface_idx, data)?
+        if !is_class_name_bytes(iface_b) {
+            fail .InvalidName { at: r.pos - 2u64 }
+        }
+        interfaces.push(iface_idx)
+        i = i + 1u64
+    }
+
+    // Fields
+    let field_count: u64 = r.read_u16(data)?.to_u64()
+    if field_count > (r.remaining() >> 3u64) {
+        fail .Truncated { at: r.pos, needed: field_count * 8u64, available: r.remaining() }
+    }
+    let fields: Vec<FieldInfo> = Vec.with_capacity(field_count)
+    i = 0u64
+    while i < field_count {
+        let f_flags: AccessFlags = AccessFlags.masked(r.read_u16(data)?, FIELD_ACCESS_MASK)
+        let f_name_idx: u16 = r.read_u16(data)?
+        let f_name_b: [u8] = cp.utf8_bytes(f_name_idx, data)?
+        if !is_unqualified_name_bytes(f_name_b) {
+            fail .InvalidName { at: r.pos - 2u64 }
+        }
+        let f_desc_idx: u16 = r.read_u16(data)?
+        let f_desc_b: [u8] = cp.utf8_bytes(f_desc_idx, data)?
+        if !is_field_descriptor_bytes(f_desc_b) {
+            fail .InvalidDescriptor { at: r.pos - 2u64 }
+        }
+        let f_attrs: Vec<Attribute> = read_attributes(mut r, data, cp, opts.parse_bytecode, 0u64)?
+        fields.push(FieldInfo {
+            access_flags: f_flags,
+            name_index: f_name_idx,
+            descriptor_index: f_desc_idx,
+            attributes: f_attrs,
+        })
+        i = i + 1u64
+    }
+    check_no_dup_fields(fields, cp, data)?
+
+    // Methods
+    let method_scope: MethodNameScope = if access_flags.is_interface() {
+        .AllowClinit
+    } else {
+        .AllowInitAndClinit
+    }
+    let method_count: u64 = r.read_u16(data)?.to_u64()
+    if method_count > (r.remaining() >> 3u64) {
+        fail .Truncated { at: r.pos, needed: method_count * 8u64, available: r.remaining() }
+    }
+    let methods: Vec<MethodInfo> = Vec.with_capacity(method_count)
+    i = 0u64
+    while i < method_count {
+        let m_flags: AccessFlags = AccessFlags.masked(r.read_u16(data)?, METHOD_ACCESS_MASK)
+        let m_name_idx: u16 = r.read_u16(data)?
+        let m_name_b: [u8] = cp.utf8_bytes(m_name_idx, data)?
+        if !is_unqualified_method_name_bytes(m_name_b, method_scope) {
+            fail .InvalidName { at: r.pos - 2u64 }
+        }
+        let m_desc_idx: u16 = r.read_u16(data)?
+        let m_desc_b: [u8] = cp.utf8_bytes(m_desc_idx, data)?
+        if !is_method_descriptor_bytes(m_desc_b) {
+            fail .InvalidDescriptor { at: r.pos - 2u64 }
+        }
+        if m_name_b[0u64] == 0x3Cu8 {
+            if std.bytes.eq(m_name_b, "<init>") {
+                if !method_descriptor_is_void(m_desc_b) {
+                    fail .InvalidDescriptor { at: r.pos - 2u64 }
+                }
+            } else if std.bytes.eq(m_name_b, "<clinit>") {
+                if !method_descriptor_is_void(m_desc_b) {
+                    fail .InvalidDescriptor { at: r.pos - 2u64 }
+                }
+                if major_version >= 51u16 && !method_descriptor_is_no_args_void(m_desc_b) {
+                    fail .InvalidDescriptor { at: r.pos - 2u64 }
+                }
+            }
+        }
+        let m_attrs: Vec<Attribute> = read_attributes(mut r, data, cp, opts.parse_bytecode, 0u64)?
+        methods.push(MethodInfo {
+            access_flags: m_flags,
+            name_index: m_name_idx,
+            descriptor_index: m_desc_idx,
+            attributes: m_attrs,
+        })
+        i = i + 1u64
+    }
+    check_no_dup_methods(methods, cp, data)?
+
+    // Class attributes
+    let attributes: Vec<Attribute> = read_attributes(mut r, data, cp, opts.parse_bytecode, 0u64)?
+
+    // JVMS §4.8: no extra bytes permitted after the classfile structure.
+    if r.pos != data.len() {
+        fail .TrailingBytes { at: r.pos, total: data.len() }
+    }
+
+    if is_module {
+        if super_class != 0u16 || !interfaces.is_empty() || !fields.is_empty() || !methods.is_empty() {
+            fail .InvalidModuleClass
+        }
+    }
+
+    validate_bootstrap_methods(cp, attributes)?
+
+    ClassFile {
+        minor_version,
+        major_version,
+        constant_pool: cp,
+        access_flags,
+        this_class,
+        super_class,
+        interfaces,
+        fields,
+        methods,
+        attributes,
+    }
+}

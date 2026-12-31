@@ -1,0 +1,875 @@
+/// JVMS §4.2 name validators, §4.3 field/method descriptor parsers, and §4.7.9.1 generic
+/// class/method/field signature parsers.
+namespace java_classfile
+
+// --- Fast zero-allocation name & descriptor byte validators ---
+
+/// Returns `true` if `b` is a valid JVMS §4.2.2 unqualified name (non-empty, no `.`, `;`, `[`, `/`).
+pub fn is_unqualified_name_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0x2Eu8 || c == 0x3Bu8 || c == 0x5Bu8 || c == 0x2Fu8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Scope controlling whether special JVM method names (`<init>`, `<clinit>`) are accepted.
+@derive(Copy, Eq, Show)
+pub enum MethodNameScope {
+    /// Reject both `<init>` and `<clinit>`.
+    NormalOnly,
+    /// Allow `<init>` in addition to normal method names.
+    AllowInit,
+    /// Allow `<clinit>` in addition to normal method names (e.g. interface methods).
+    AllowClinit,
+    /// Allow both `<init>` and `<clinit>` (regular class methods).
+    AllowInitAndClinit,
+}
+
+/// Returns `true` if `b` is a valid JVMS §4.2.2 unqualified method name under `scope`.
+pub fn is_unqualified_method_name_bytes(b: [u8], scope: MethodNameScope) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return false
+    }
+    if b[0u64] == 0x3Cu8 {
+        // '<'
+        let allow_init: bool = scope is .AllowInit | .AllowInitAndClinit
+        let allow_clinit: bool = scope is .AllowClinit | .AllowInitAndClinit
+        if allow_init && n == 6u64 && std.bytes.eq(b, "<init>") {
+            return true
+        }
+        if allow_clinit && n == 8u64 && std.bytes.eq(b, "<clinit>") {
+            return true
+        }
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0x2Eu8 || c == 0x3Bu8 || c == 0x5Bu8 || c == 0x2Fu8 || c == 0x3Cu8 || c == 0x3Eu8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Returns `true` if `b` is a valid JVMS §4.2.1 binary class/interface name (`a/b/C`).
+pub fn is_binary_name_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return false
+    }
+    let seg_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0x2Fu8 {
+            if seg_len == 0u64 {
+                return false
+            }
+            seg_len = 0u64
+        } else if c == 0x2Eu8 || c == 0x3Bu8 || c == 0x5Bu8 {
+            return false
+        } else {
+            seg_len = seg_len + 1u64
+        }
+        i = i + 1u64
+    }
+    seg_len > 0u64
+}
+
+/// Strict binary class name validator matching `cafebabe::descriptors::ClassName`
+/// (rejects `.`, `;`, `[`, `<`, `>`, leading/trailing/consecutive `/`, and empty names).
+pub fn is_class_name_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return false
+    }
+    let seg_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0x2Fu8 {
+            if seg_len == 0u64 {
+                return false
+            }
+            seg_len = 0u64
+        } else if c == 0x2Eu8 || c == 0x3Bu8 || c == 0x5Bu8 || c == 0x3Cu8 || c == 0x3Eu8 {
+            return false
+        } else {
+            seg_len = seg_len + 1u64
+        }
+        i = i + 1u64
+    }
+    seg_len > 0u64
+}
+
+/// Returns `true` if `b` is a valid JVMS §4.7.25 module name.
+pub fn is_module_name_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c <= 0x1Fu8 || c == 0x3Au8 || c == 0x40u8 {
+            return false
+        }
+        if c == 0x5Cu8 {
+            // '\\' must escape '\\', ':', or '@'
+            if i + 1u64 >= n {
+                return false
+            }
+            let next: u8 = b[i + 1u64]
+            if next != 0x5Cu8 && next != 0x3Au8 && next != 0x40u8 {
+                return false
+            }
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    true
+}
+
+priv fn field_descriptor_span_opt(b: [u8], start: u64) -> Option<u64> {
+    let n: u64 = b.len()
+    let i: u64 = start
+    let dims: u64 = 0u64
+    while i < n && b[i] == 0x5Bu8 {
+        dims = dims + 1u64
+        if dims > 255u64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let tag: u8 = b[i]
+    if tag == 0x42u8 || tag == 0x43u8 || tag == 0x44u8 || tag == 0x46u8
+        || tag == 0x49u8 || tag == 0x4Au8 || tag == 0x53u8 || tag == 0x5Au8
+    {
+        return .Some(i + 1u64)
+    }
+    if tag == 0x4Cu8 {
+        // 'L' ClassName ';'
+        i = i + 1u64
+        let seg_len: u64 = 0u64
+        while i < n {
+            let c: u8 = b[i]
+            if c == 0x3Bu8 {
+                if seg_len == 0u64 {
+                    return .None
+                }
+                return .Some(i + 1u64)
+            }
+            if c == 0x2Fu8 {
+                if seg_len == 0u64 {
+                    return .None
+                }
+                seg_len = 0u64
+            } else if c == 0x2Eu8 || c == 0x5Bu8 || c == 0x3Cu8 || c == 0x3Eu8 {
+                return .None
+            } else {
+                seg_len = seg_len + 1u64
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    .None
+}
+
+/// Validate one JVMS §4.3.2 field descriptor starting at `start` and return the index just past it.
+pub fn validate_field_descriptor_span(b: [u8], start: u64) -> u64 fails { ParseError } {
+    let .Some(end) = field_descriptor_span_opt(b, start) else {
+        fail .InvalidDescriptor { at: start }
+    }
+    end
+}
+
+/// Returns `true` if the entire byte slice `b` is a valid JVMS §4.3.2 field descriptor.
+pub fn is_field_descriptor_bytes(b: [u8]) -> bool {
+    let .Some(end) = field_descriptor_span_opt(b, 0u64) else {
+        return false
+    }
+    end == b.len()
+}
+
+/// Returns `true` if `b` is a valid JVMS array type descriptor (`[...`).
+pub fn is_array_descriptor_bytes(b: [u8]) -> bool {
+    b.len() > 0u64 && b[0u64] == 0x5Bu8 && is_field_descriptor_bytes(b)
+}
+
+/// Returns `true` if `b` is a valid JVMS §4.3.3 return descriptor (`V` or a field descriptor).
+pub fn is_return_descriptor_bytes(b: [u8]) -> bool {
+    if b.len() == 1u64 && b[0u64] == 0x56u8 {
+        return true
+    }
+    is_field_descriptor_bytes(b)
+}
+
+/// Returns `true` if the entire byte slice `b` is a valid JVMS §4.3.3 method descriptor.
+pub fn is_method_descriptor_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n < 3u64 || b[0u64] != 0x28u8 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n && b[i] != 0x29u8 {
+        let .Some(next) = field_descriptor_span_opt(b, i) else {
+            return false
+        }
+        i = next
+    }
+    if i >= n || b[i] != 0x29u8 {
+        return false
+    }
+    i = i + 1u64
+    if i >= n {
+        return false
+    }
+    if b[i] == 0x56u8 {
+        return i + 1u64 == n
+    }
+    let .Some(ret_end) = field_descriptor_span_opt(b, i) else {
+        return false
+    }
+    ret_end == n
+}
+
+/// Check if a validated method descriptor byte slice has `V` (void) return type.
+@inline(always)
+pub fn method_descriptor_is_void(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    n >= 3u64 && b[n - 1u64] == 0x56u8 && b[n - 2u64] == 0x29u8
+}
+
+/// Check if a validated method descriptor byte slice is exactly `()V`.
+@inline(always)
+pub fn method_descriptor_is_no_args_void(b: [u8]) -> bool {
+    b.len() == 3u64 && b[0u64] == 0x28u8 && b[1u64] == 0x29u8 && b[2u64] == 0x56u8
+}
+
+// --- Structured JVMS §4.3 Descriptors ---
+
+/// JVM primitive base type (`B`, `C`, `D`, `F`, `I`, `J`, `S`, `Z`).
+@derive(Copy, Eq, Show)
+pub enum BaseType {
+    Byte,
+    Char,
+    Double,
+    Float,
+    Int,
+    Long,
+    Short,
+    Boolean,
+}
+
+/// Single-character JVM descriptor code for a primitive `BaseType`.
+pub fn BaseType.code(t: BaseType) -> str {
+    match t {
+        .Byte => "B",
+        .Char => "C",
+        .Double => "D",
+        .Float => "F",
+        .Int => "I",
+        .Long => "J",
+        .Short => "S",
+        .Boolean => "Z",
+    }
+}
+
+/// Non-array component type of a JVMS §4.3.2 field descriptor.
+@derive(Eq, Show)
+pub enum FieldType {
+    /// Primitive type (`B`, `C`, `D`, `F`, `I`, `J`, `S`, `Z`).
+    Base(BaseType),
+    /// Reference class type (`L<binary_name>;`), storing the internal binary class name without `L`/`;`.
+    Object(str),
+}
+
+/// Parsed JVMS §4.3.2 field descriptor (`dimensions` leading `[` + `field_type`).
+@derive(Eq, Show)
+pub struct FieldDescriptor {
+    /// Array nesting depth (`0` for non-arrays, `1..=255` for array types).
+    pub dimensions: u8,
+    /// Element or scalar type.
+    pub field_type: FieldType,
+}
+
+/// Format a `FieldDescriptor` back to canonical JVMS descriptor syntax.
+pub fn FieldDescriptor.to_descriptor_str(d: FieldDescriptor) -> str {
+    let out: str = ""
+    let i: u8 = 0u8
+    while i < d.dimensions {
+        out.push("[")
+        i = i + 1u8
+    }
+    match d.field_type {
+        .Base(b) => out.push(b.code()),
+        .Object(cls) => {
+            out.push("L")
+            out.push(cls)
+            out.push(";")
+        },
+    }
+    out
+}
+
+/// Parsed JVMS §4.3.3 return descriptor (`V` or a `FieldDescriptor`).
+@derive(Eq, Show)
+pub enum ReturnDescriptor {
+    Void,
+    Field(FieldDescriptor),
+}
+
+/// Format a `ReturnDescriptor` back to canonical JVMS descriptor syntax.
+pub fn ReturnDescriptor.to_descriptor_str(r: ReturnDescriptor) -> str {
+    match r {
+        .Void => "V",
+        .Field(f) => f.to_descriptor_str(),
+    }
+}
+
+/// Parsed JVMS §4.3.3 method descriptor (`(Param*)Return`).
+@derive(Eq, Show)
+pub struct MethodDescriptor {
+    /// Parameter field descriptors in declaration order.
+    pub parameters: Vec<FieldDescriptor>,
+    /// Return descriptor (`Void` or `Field`).
+    pub return_type: ReturnDescriptor,
+}
+
+/// Format a `MethodDescriptor` back to canonical JVMS descriptor syntax.
+pub fn MethodDescriptor.to_descriptor_str(m: MethodDescriptor) -> str {
+    let out: str = "("
+    for p in m.parameters {
+        out.push(p.to_descriptor_str())
+    }
+    out.push(")")
+    out.push(m.return_type.to_descriptor_str())
+    out
+}
+
+priv fn parse_field_descriptor_at(s: str, b: [u8], start: u64) -> (FieldDescriptor, u64) fails { ParseError } {
+    let n: u64 = b.len()
+    let i: u64 = start
+    let dims: u64 = 0u64
+    while i < n && b[i] == 0x5Bu8 {
+        dims = dims + 1u64
+        if dims > 255u64 {
+            fail .InvalidDescriptor { at: i }
+        }
+        i = i + 1u64
+    }
+    if i >= n {
+        fail .InvalidDescriptor { at: i }
+    }
+    let c: u8 = b[i]
+    let d8: u8 = dims.to_u8()
+    if c == 0x42u8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Byte) }, i + 1u64) }
+    if c == 0x43u8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Char) }, i + 1u64) }
+    if c == 0x44u8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Double) }, i + 1u64) }
+    if c == 0x46u8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Float) }, i + 1u64) }
+    if c == 0x49u8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Int) }, i + 1u64) }
+    if c == 0x4Au8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Long) }, i + 1u64) }
+    if c == 0x53u8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Short) }, i + 1u64) }
+    if c == 0x5Au8 { return (FieldDescriptor { dimensions: d8, field_type: .Base(.Boolean) }, i + 1u64) }
+    if c == 0x4Cu8 {
+        let name_start: u64 = i + 1u64
+        let j: u64 = name_start
+        let seg_len: u64 = 0u64
+        while j < n {
+            let ch: u8 = b[j]
+            if ch == 0x3Bu8 {
+                if seg_len == 0u64 {
+                    fail .InvalidDescriptor { at: j }
+                }
+                let cls: str = s[name_start..j].clone()
+                return (FieldDescriptor { dimensions: d8, field_type: .Object(cls) }, j + 1u64)
+            }
+            if ch == 0x2Fu8 {
+                if seg_len == 0u64 {
+                    fail .InvalidDescriptor { at: j }
+                }
+                seg_len = 0u64
+            } else if ch == 0x2Eu8 || ch == 0x5Bu8 || ch == 0x3Cu8 || ch == 0x3Eu8 {
+                fail .InvalidDescriptor { at: j }
+            } else {
+                seg_len = seg_len + 1u64
+            }
+            j = j + 1u64
+        }
+        fail .InvalidDescriptor { at: j }
+    }
+    fail .InvalidDescriptor { at: i }
+}
+
+/// Parse a complete JVMS §4.3.2 field descriptor string (e.g. `"[Ljava/lang/String;"`, `"I"`).
+pub fn parse_field_descriptor(s: str) -> FieldDescriptor fails { ParseError } {
+    let b: [u8] = s
+    let (desc, end_pos) = parse_field_descriptor_at(s, b, 0u64)?
+    if end_pos != b.len() {
+        fail .InvalidDescriptor { at: end_pos }
+    }
+    desc
+}
+
+/// Parse a complete JVMS §4.3.3 method descriptor string (e.g. `"(I[Ljava/lang/String;D)Z"`).
+pub fn parse_method_descriptor(s: str) -> MethodDescriptor fails { ParseError } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n < 3u64 || b[0u64] != 0x28u8 {
+        fail .InvalidDescriptor { at: 0u64 }
+    }
+    let i: u64 = 1u64
+    let params: Vec<FieldDescriptor> = Vec.new()
+    while i < n && b[i] != 0x29u8 {
+        let (param, next_pos) = parse_field_descriptor_at(s, b, i)?
+        params.push(move param)
+        i = next_pos
+    }
+    if i >= n || b[i] != 0x29u8 {
+        fail .InvalidDescriptor { at: i }
+    }
+    i = i + 1u64
+    if i >= n {
+        fail .InvalidDescriptor { at: i }
+    }
+    let ret: ReturnDescriptor = if b[i] == 0x56u8 {
+        if i + 1u64 != n {
+            fail .InvalidDescriptor { at: i + 1u64 }
+        }
+        .Void
+    } else {
+        let (fd, end_pos) = parse_field_descriptor_at(s, b, i)?
+        if end_pos != n {
+            fail .InvalidDescriptor { at: end_pos }
+        }
+        .Field(fd)
+    }
+    MethodDescriptor { parameters: params, return_type: ret }
+}
+
+// --- JVMS §4.7.9.1 Generic Signatures ---
+
+/// Generic type argument inside `<...>` (`*`, `+T`, `-T`, or exact `T`).
+@derive(Eq, Show)
+pub enum TypeArgument {
+    /// Unbounded wildcard (`*`).
+    Any,
+    /// Upper-bounded wildcard (`+ReferenceTypeSignature`).
+    WildcardPlus(ReferenceTypeSignature),
+    /// Lower-bounded wildcard (`-ReferenceTypeSignature`).
+    WildcardMinus(ReferenceTypeSignature),
+    /// Invariant type argument (`ReferenceTypeSignature`).
+    Exact(ReferenceTypeSignature),
+}
+
+/// Simple class segment with optional generic type arguments (e.g. `Comparable<TT;>`).
+@derive(Eq, Show)
+pub struct SimpleClassTypeSignature {
+    pub name: str,
+    pub type_arguments: Vec<TypeArgument>,
+}
+
+/// Full class type signature (`Lpkg/Outer<TA;>.Inner<TB;>;`).
+@derive(Eq, Show)
+pub struct ClassTypeSignature {
+    /// Slash-separated package prefix without trailing slash (empty if default package).
+    pub package_specifier: str,
+    /// Top-level simple class type signature.
+    pub simple: SimpleClassTypeSignature,
+    /// Nested inner class suffixes (`.Inner<...>`).
+    pub suffixes: Vec<SimpleClassTypeSignature>,
+}
+
+/// JVMS §4.7.9.1 `ReferenceTypeSignature` (`ClassTypeSignature`, `TypeVariableSignature`, `ArrayTypeSignature`).
+@derive(Eq, Show)
+pub enum ReferenceTypeSignature {
+    /// `L...;`
+    Class(ClassTypeSignature),
+    /// `T<identifier>;`
+    TypeVariable(str),
+    /// `[...<JavaTypeSignature>`
+    Array { dimensions: u8, component: JavaTypeSignature },
+}
+
+/// JVMS §4.7.9.1 `JavaTypeSignature` (primitive base type or reference type signature).
+@derive(Eq, Show)
+pub enum JavaTypeSignature {
+    Base(BaseType),
+    Reference(ReferenceTypeSignature),
+}
+
+/// Formal generic type parameter (`Identifier ClassBound InterfaceBound*`).
+@derive(Eq, Show)
+pub struct TypeParameter {
+    pub identifier: str,
+    pub class_bound: Option<ReferenceTypeSignature>,
+    pub interface_bounds: Vec<ReferenceTypeSignature>,
+}
+
+/// Generic `throws` clause entry (`^ClassTypeSignature` or `^TypeVariableSignature`).
+@derive(Eq, Show)
+pub enum ThrowsSignature {
+    Class(ClassTypeSignature),
+    TypeVariable(str),
+}
+
+/// Generic method return result (`V` or `JavaTypeSignature`).
+@derive(Eq, Show)
+pub enum SignatureResult {
+    Void,
+    Type(JavaTypeSignature),
+}
+
+/// Parsed JVMS §4.7.9.1 `ClassSignature`.
+@derive(Eq, Show)
+pub struct ClassSignature {
+    pub type_parameters: Vec<TypeParameter>,
+    pub superclass: ClassTypeSignature,
+    pub superinterfaces: Vec<ClassTypeSignature>,
+}
+
+/// Parsed JVMS §4.7.9.1 `MethodSignature`.
+@derive(Eq, Show)
+pub struct MethodSignature {
+    pub type_parameters: Vec<TypeParameter>,
+    pub parameters: Vec<JavaTypeSignature>,
+    pub result: SignatureResult,
+    pub throws: Vec<ThrowsSignature>,
+}
+
+priv fn is_sig_identifier_stop(c: u8) -> bool {
+    c == 0x2Eu8 || c == 0x3Bu8 || c == 0x5Bu8 || c == 0x2Fu8
+        || c == 0x3Cu8 || c == 0x3Eu8 || c == 0x3Au8
+}
+
+priv fn parse_sig_identifier(s: str, b: [u8], pos: u64) -> (str, u64) fails { ParseError } {
+    let n: u64 = b.len()
+    let i: u64 = pos
+    while i < n && !is_sig_identifier_stop(b[i]) {
+        i = i + 1u64
+    }
+    if i == pos {
+        fail .InvalidSignature { at: pos }
+    }
+    (s[pos..i].clone(), i)
+}
+
+priv fn parse_type_arguments(s: str, b: [u8], pos: u64, depth: u64) -> (Vec<TypeArgument>, u64) fails { ParseError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let n: u64 = b.len()
+    if pos >= n || b[pos] != 0x3Cu8 {
+        fail .InvalidSignature { at: pos }
+    }
+    let i: u64 = pos + 1u64
+    let args: Vec<TypeArgument> = Vec.new()
+    while i < n && b[i] != 0x3Eu8 {
+        let c: u8 = b[i]
+        if c == 0x2Au8 {
+            // '*'
+            args.push(.Any)
+            i = i + 1u64
+        } else if c == 0x2Bu8 {
+            // '+'
+            let (rt, next_i) = parse_ref_type_sig(s, b, i + 1u64, depth + 1u64)?
+            args.push(.WildcardPlus(rt))
+            i = next_i
+        } else if c == 0x2Du8 {
+            // '-'
+            let (rt, next_i) = parse_ref_type_sig(s, b, i + 1u64, depth + 1u64)?
+            args.push(.WildcardMinus(rt))
+            i = next_i
+        } else {
+            let (rt, next_i) = parse_ref_type_sig(s, b, i, depth + 1u64)?
+            args.push(.Exact(rt))
+            i = next_i
+        }
+    }
+    if args.is_empty() || i >= n || b[i] != 0x3Eu8 {
+        fail .InvalidSignature { at: i }
+    }
+    (args, i + 1u64)
+}
+
+priv fn parse_class_type_sig(s: str, b: [u8], pos: u64, depth: u64) -> (ClassTypeSignature, u64) fails { ParseError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let n: u64 = b.len()
+    if pos >= n || b[pos] != 0x4Cu8 {
+        fail .InvalidSignature { at: pos }
+    }
+    let i: u64 = pos + 1u64
+    let pkg_start: u64 = i
+    let last_slash: u64 = 0u64
+    let has_pkg: bool = false
+
+    // Scan PackageSpecifier* (`Identifier '/'`) until the final SimpleClassTypeSignature identifier.
+    let seg_start: u64 = i
+    let seg_end: u64 = i
+    while true {
+        seg_start = i
+        while i < n && !is_sig_identifier_stop(b[i]) {
+            i = i + 1u64
+        }
+        if i == seg_start {
+            fail .InvalidSignature { at: seg_start }
+        }
+        seg_end = i
+        if i < n && b[i] == 0x2Fu8 {
+            has_pkg = true
+            last_slash = i
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+
+    let pkg: str = if has_pkg { s[pkg_start..last_slash].clone() } else { "" }
+    let simple_name: str = s[seg_start..seg_end].clone()
+    let simple_args: Vec<TypeArgument> = if i < n && b[i] == 0x3Cu8 {
+        let (ta, next_i) = parse_type_arguments(s, b, i, depth + 1u64)?
+        i = next_i
+        ta
+    } else {
+        Vec.new()
+    }
+    let simple: SimpleClassTypeSignature = SimpleClassTypeSignature {
+        name: simple_name,
+        type_arguments: simple_args,
+    }
+
+    let suffixes: Vec<SimpleClassTypeSignature> = Vec.new()
+    while i < n && b[i] == 0x2Eu8 {
+        i = i + 1u64
+        let (suf_name, after_name) = parse_sig_identifier(s, b, i)?
+        i = after_name
+        let suf_args: Vec<TypeArgument> = if i < n && b[i] == 0x3Cu8 {
+            let (ta, next_i) = parse_type_arguments(s, b, i, depth + 1u64)?
+            i = next_i
+            ta
+        } else {
+            Vec.new()
+        }
+        suffixes.push(SimpleClassTypeSignature { name: suf_name, type_arguments: suf_args })
+    }
+
+    if i >= n || b[i] != 0x3Bu8 {
+        fail .InvalidSignature { at: i }
+    }
+    (ClassTypeSignature { package_specifier: pkg, simple, suffixes }, i + 1u64)
+}
+
+priv fn parse_type_var_sig(s: str, b: [u8], pos: u64) -> (str, u64) fails { ParseError } {
+    let n: u64 = b.len()
+    if pos >= n || b[pos] != 0x54u8 {
+        fail .InvalidSignature { at: pos }
+    }
+    let (id, after_id) = parse_sig_identifier(s, b, pos + 1u64)?
+    if after_id >= n || b[after_id] != 0x3Bu8 {
+        fail .InvalidSignature { at: after_id }
+    }
+    (id, after_id + 1u64)
+}
+
+priv fn parse_ref_type_sig(s: str, b: [u8], pos: u64, depth: u64) -> (ReferenceTypeSignature, u64) fails { ParseError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let n: u64 = b.len()
+    if pos >= n {
+        fail .InvalidSignature { at: pos }
+    }
+    let c: u8 = b[pos]
+    if c == 0x4Cu8 {
+        let (ct, next_i) = parse_class_type_sig(s, b, pos, depth + 1u64)?
+        return (.Class(ct), next_i)
+    }
+    if c == 0x54u8 {
+        let (tv, next_i) = parse_type_var_sig(s, b, pos)?
+        return (.TypeVariable(tv), next_i)
+    }
+    if c == 0x5Bu8 {
+        let i: u64 = pos
+        let dims: u64 = 0u64
+        while i < n && b[i] == 0x5Bu8 {
+            dims = dims + 1u64
+            if dims > 255u64 {
+                fail .InvalidSignature { at: i }
+            }
+            i = i + 1u64
+        }
+        let (comp, next_i) = parse_java_type_sig(s, b, i, depth + 1u64)?
+        return (.Array { dimensions: dims.to_u8(), component: comp }, next_i)
+    }
+    fail .InvalidSignature { at: pos }
+}
+
+priv fn parse_java_type_sig(s: str, b: [u8], pos: u64, depth: u64) -> (JavaTypeSignature, u64) fails { ParseError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let n: u64 = b.len()
+    if pos >= n {
+        fail .InvalidSignature { at: pos }
+    }
+    let c: u8 = b[pos]
+    if c == 0x42u8 { return (.Base(.Byte), pos + 1u64) }
+    if c == 0x43u8 { return (.Base(.Char), pos + 1u64) }
+    if c == 0x44u8 { return (.Base(.Double), pos + 1u64) }
+    if c == 0x46u8 { return (.Base(.Float), pos + 1u64) }
+    if c == 0x49u8 { return (.Base(.Int), pos + 1u64) }
+    if c == 0x4Au8 { return (.Base(.Long), pos + 1u64) }
+    if c == 0x53u8 { return (.Base(.Short), pos + 1u64) }
+    if c == 0x5Au8 { return (.Base(.Boolean), pos + 1u64) }
+    let (rt, next_i) = parse_ref_type_sig(s, b, pos, depth + 1u64)?
+    (.Reference(rt), next_i)
+}
+
+priv fn parse_type_parameters(s: str, b: [u8], pos: u64, depth: u64) -> (Vec<TypeParameter>, u64) fails { ParseError } {
+    let n: u64 = b.len()
+    if pos >= n || b[pos] != 0x3Cu8 {
+        return (Vec.new(), pos)
+    }
+    let i: u64 = pos + 1u64
+    let params: Vec<TypeParameter> = Vec.new()
+    while i < n && b[i] != 0x3Eu8 {
+        let (id, after_id) = parse_sig_identifier(s, b, i)?
+        i = after_id
+        // ClassBound: ':' [ReferenceTypeSignature]
+        if i >= n || b[i] != 0x3Au8 {
+            fail .InvalidSignature { at: i }
+        }
+        i = i + 1u64
+        let class_bound: Option<ReferenceTypeSignature> = if i < n && (b[i] == 0x4Cu8 || b[i] == 0x54u8 || b[i] == 0x5Bu8) {
+            let (cb, next_i) = parse_ref_type_sig(s, b, i, depth + 1u64)?
+            i = next_i
+            .Some(cb)
+        } else {
+            .None
+        }
+        // InterfaceBound*: (':' ReferenceTypeSignature)*
+        let iface_bounds: Vec<ReferenceTypeSignature> = Vec.new()
+        while i < n && b[i] == 0x3Au8 {
+            let (ib, next_i) = parse_ref_type_sig(s, b, i + 1u64, depth + 1u64)?
+            iface_bounds.push(move ib)
+            i = next_i
+        }
+        params.push(TypeParameter {
+            identifier: id,
+            class_bound,
+            interface_bounds: iface_bounds,
+        })
+    }
+    if params.is_empty() || i >= n || b[i] != 0x3Eu8 {
+        fail .InvalidSignature { at: i }
+    }
+    (params, i + 1u64)
+}
+
+/// Parse a JVMS §4.7.9.1 generic `ClassSignature`
+/// (e.g. `"<T:Ljava/lang/Comparable<TT;>;>Ljava/lang/Object;Ljava/io/Serializable;"`).
+pub fn parse_class_signature(s: str) -> ClassSignature fails { ParseError } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let (type_params, pos1) = parse_type_parameters(s, b, 0u64, 0u64)?
+    let (superclass, pos2) = parse_class_type_sig(s, b, pos1, 0u64)?
+    let i: u64 = pos2
+    let ifaces: Vec<ClassTypeSignature> = Vec.new()
+    while i < n {
+        let (iface, next_i) = parse_class_type_sig(s, b, i, 0u64)?
+        ifaces.push(move iface)
+        i = next_i
+    }
+    ClassSignature {
+        type_parameters: type_params,
+        superclass,
+        superinterfaces: ifaces,
+    }
+}
+
+/// Parse a JVMS §4.7.9.1 generic `MethodSignature`
+/// (e.g. `"<T:Ljava/lang/Object;>(TT;[I)Ljava/util/List<TT;>;^Ljava/io/IOException;"`).
+pub fn parse_method_signature(s: str) -> MethodSignature fails { ParseError } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let (type_params, pos1) = parse_type_parameters(s, b, 0u64, 0u64)?
+    let i: u64 = pos1
+    if i >= n || b[i] != 0x28u8 {
+        fail .InvalidSignature { at: i }
+    }
+    i = i + 1u64
+    let params: Vec<JavaTypeSignature> = Vec.new()
+    while i < n && b[i] != 0x29u8 {
+        let (p, next_i) = parse_java_type_sig(s, b, i, 0u64)?
+        params.push(move p)
+        i = next_i
+    }
+    if i >= n || b[i] != 0x29u8 {
+        fail .InvalidSignature { at: i }
+    }
+    i = i + 1u64
+    if i >= n {
+        fail .InvalidSignature { at: i }
+    }
+    let result: SignatureResult = if b[i] == 0x56u8 {
+        i = i + 1u64
+        .Void
+    } else {
+        let (jt, next_i) = parse_java_type_sig(s, b, i, 0u64)?
+        i = next_i
+        .Type(jt)
+    }
+    let throws: Vec<ThrowsSignature> = Vec.new()
+    while i < n {
+        if b[i] != 0x5Eu8 {
+            fail .InvalidSignature { at: i }
+        }
+        i = i + 1u64
+        if i >= n {
+            fail .InvalidSignature { at: i }
+        }
+        if b[i] == 0x4Cu8 {
+            let (ct, next_i) = parse_class_type_sig(s, b, i, 0u64)?
+            throws.push(.Class(ct))
+            i = next_i
+        } else if b[i] == 0x54u8 {
+            let (tv, next_i) = parse_type_var_sig(s, b, i)?
+            throws.push(.TypeVariable(tv))
+            i = next_i
+        } else {
+            fail .InvalidSignature { at: i }
+        }
+    }
+    MethodSignature {
+        type_parameters: type_params,
+        parameters: params,
+        result,
+        throws,
+    }
+}
+
+/// Parse a JVMS §4.7.9.1 generic `FieldSignature` (`ReferenceTypeSignature`).
+pub fn parse_field_signature(s: str) -> ReferenceTypeSignature fails { ParseError } {
+    let b: [u8] = s
+    let (rt, end_pos) = parse_ref_type_sig(s, b, 0u64, 0u64)?
+    if end_pos != b.len() {
+        fail .InvalidSignature { at: end_pos }
+    }
+    rt
+}

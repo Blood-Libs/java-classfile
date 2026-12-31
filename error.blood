@@ -1,0 +1,432 @@
+/// Core constants, zero-copy reader, access flag bitmasks, and allocation-free error types
+/// for the JVM classfile format (JVMS Java SE 21, classfile versions 45..=69).
+namespace java_classfile
+
+// --- Classfile header constants ---
+
+/// JVM classfile magic number (`0xCAFEBABE`).
+pub const CLASS_MAGIC: u32 = 0xCAFE_BABEu32
+
+/// Minimum supported JVMS major version (Java 1.1 = 45).
+pub const MIN_MAJOR_VERSION: u16 = 45u16
+
+/// Maximum supported JVMS major version (Java 25 = 69; Java 21 = 65, Java 17 = 61).
+pub const MAX_MAJOR_VERSION: u16 = 69u16
+
+/// Maximum nesting depth for recursive attributes, annotations, and generic signatures (anti-DoS).
+pub const MAX_DEPTH: u64 = 64u64
+
+/// Maximum number of array dimensions permitted by JVMS §4.3.2 (`255`).
+pub const MAX_ARRAY_DIMENSIONS: u8 = 255u8
+
+// --- Constant Pool tags (JVMS Table 4.4-B) ---
+
+/// `CONSTANT_Utf8` tag (`1`).
+pub const CP_TAG_UTF8: u8 = 1u8
+/// `CONSTANT_Integer` tag (`3`).
+pub const CP_TAG_INTEGER: u8 = 3u8
+/// `CONSTANT_Float` tag (`4`).
+pub const CP_TAG_FLOAT: u8 = 4u8
+/// `CONSTANT_Long` tag (`5`, occupies 2 constant pool slots).
+pub const CP_TAG_LONG: u8 = 5u8
+/// `CONSTANT_Double` tag (`6`, occupies 2 constant pool slots).
+pub const CP_TAG_DOUBLE: u8 = 6u8
+/// `CONSTANT_Class` tag (`7`).
+pub const CP_TAG_CLASS: u8 = 7u8
+/// `CONSTANT_String` tag (`8`).
+pub const CP_TAG_STRING: u8 = 8u8
+/// `CONSTANT_Fieldref` tag (`9`).
+pub const CP_TAG_FIELDREF: u8 = 9u8
+/// `CONSTANT_Methodref` tag (`10`).
+pub const CP_TAG_METHODREF: u8 = 10u8
+/// `CONSTANT_InterfaceMethodref` tag (`11`).
+pub const CP_TAG_INTERFACE_METHODREF: u8 = 11u8
+/// `CONSTANT_NameAndType` tag (`12`).
+pub const CP_TAG_NAME_AND_TYPE: u8 = 12u8
+/// `CONSTANT_MethodHandle` tag (`15`, Java 7 / v51+).
+pub const CP_TAG_METHOD_HANDLE: u8 = 15u8
+/// `CONSTANT_MethodType` tag (`16`, Java 7 / v51+).
+pub const CP_TAG_METHOD_TYPE: u8 = 16u8
+/// `CONSTANT_Dynamic` tag (`17`, Java 11 / v55+).
+pub const CP_TAG_DYNAMIC: u8 = 17u8
+/// `CONSTANT_InvokeDynamic` tag (`18`, Java 7 / v51+).
+pub const CP_TAG_INVOKE_DYNAMIC: u8 = 18u8
+/// `CONSTANT_Module` tag (`19`, Java 9 / v53+).
+pub const CP_TAG_MODULE: u8 = 19u8
+/// `CONSTANT_Package` tag (`20`, Java 9 / v53+).
+pub const CP_TAG_PACKAGE: u8 = 20u8
+
+// --- Access flag bitmasks (JVMS Tables 4.1-B, 4.5-A, 4.6-A, 4.7.6-A, 4.7.24-A, 4.7.25) ---
+
+pub const ACC_PUBLIC: u16 = 0x0001u16
+pub const ACC_PRIVATE: u16 = 0x0002u16
+pub const ACC_PROTECTED: u16 = 0x0004u16
+pub const ACC_STATIC: u16 = 0x0008u16
+pub const ACC_FINAL: u16 = 0x0010u16
+pub const ACC_SUPER: u16 = 0x0020u16
+pub const ACC_SYNCHRONIZED: u16 = 0x0020u16
+pub const ACC_OPEN: u16 = 0x0020u16
+pub const ACC_TRANSITIVE: u16 = 0x0020u16
+pub const ACC_VOLATILE: u16 = 0x0040u16
+pub const ACC_BRIDGE: u16 = 0x0040u16
+pub const ACC_STATIC_PHASE: u16 = 0x0040u16
+pub const ACC_TRANSIENT: u16 = 0x0080u16
+pub const ACC_VARARGS: u16 = 0x0080u16
+pub const ACC_NATIVE: u16 = 0x0100u16
+pub const ACC_INTERFACE: u16 = 0x0200u16
+pub const ACC_ABSTRACT: u16 = 0x0400u16
+pub const ACC_STRICT: u16 = 0x0800u16
+pub const ACC_SYNTHETIC: u16 = 0x1000u16
+pub const ACC_ANNOTATION: u16 = 0x2000u16
+pub const ACC_ENUM: u16 = 0x4000u16
+pub const ACC_MANDATED: u16 = 0x8000u16
+pub const ACC_MODULE: u16 = 0x8000u16
+
+/// Valid bitmask for class access flags (JVMS Table 4.1-B).
+pub const CLASS_ACCESS_MASK: u16 =
+    ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_INTERFACE | ACC_ABSTRACT
+    | ACC_SYNTHETIC | ACC_ANNOTATION | ACC_ENUM | ACC_MODULE
+
+/// Valid bitmask for field access flags (JVMS Table 4.5-A).
+pub const FIELD_ACCESS_MASK: u16 =
+    ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_STATIC | ACC_FINAL
+    | ACC_VOLATILE | ACC_TRANSIENT | ACC_SYNTHETIC | ACC_ENUM
+
+/// Valid bitmask for method access flags (JVMS Table 4.6-A).
+pub const METHOD_ACCESS_MASK: u16 =
+    ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_STATIC | ACC_FINAL
+    | ACC_SYNCHRONIZED | ACC_BRIDGE | ACC_VARARGS | ACC_NATIVE
+    | ACC_ABSTRACT | ACC_STRICT | ACC_SYNTHETIC
+
+/// Valid bitmask for inner class access flags (JVMS Table 4.7.6-A).
+pub const INNER_CLASS_ACCESS_MASK: u16 =
+    ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_STATIC | ACC_FINAL
+    | ACC_INTERFACE | ACC_ABSTRACT | ACC_SYNTHETIC | ACC_ANNOTATION | ACC_ENUM
+
+/// Valid bitmask for `MethodParameters` access flags (JVMS §4.7.24).
+pub const METHOD_PARAM_ACCESS_MASK: u16 = ACC_FINAL | ACC_SYNTHETIC | ACC_MANDATED
+
+/// Valid bitmask for `Module` flags (JVMS §4.7.25).
+pub const MODULE_ACCESS_MASK: u16 = ACC_OPEN | ACC_SYNTHETIC | ACC_MANDATED
+
+/// Valid bitmask for `Module.requires` flags (JVMS §4.7.25).
+pub const MODULE_REQUIRES_MASK: u16 =
+    ACC_TRANSITIVE | ACC_STATIC_PHASE | ACC_SYNTHETIC | ACC_MANDATED
+
+/// Valid bitmask for `Module.exports` flags (JVMS §4.7.25).
+pub const MODULE_EXPORTS_MASK: u16 = ACC_SYNTHETIC | ACC_MANDATED
+
+/// Valid bitmask for `Module.opens` flags (JVMS §4.7.25).
+pub const MODULE_OPENS_MASK: u16 = ACC_SYNTHETIC | ACC_MANDATED
+
+/// Zero-copy half-open byte span `[start, start + len)` referencing the input classfile buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    /// Start offset in bytes from the beginning of the classfile slice.
+    pub start: u64,
+    /// Byte length of the referenced slice.
+    pub len: u64,
+}
+
+/// Construct an empty `ByteRange` at offset 0.
+@inline(always)
+pub fn ByteRange.empty() -> ByteRange {
+    ByteRange { start: 0u64, len: 0u64 }
+}
+
+/// Construct a `ByteRange` with explicit `start` and `len`.
+@inline(always)
+pub fn ByteRange.new(start: u64, len: u64) -> ByteRange {
+    ByteRange { start, len }
+}
+
+/// Exclusive end offset `start + len`.
+@inline(always)
+@overflow(wrap)
+pub fn ByteRange.end(r: ByteRange) -> u64 {
+    r.start + r.len
+}
+
+/// Returns `true` when `len == 0`.
+@inline(always)
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.len == 0u64
+}
+
+/// Borrow the referenced byte slice from `data`.
+@inline(always)
+pub fn ByteRange.slice(r: ByteRange, data: [u8]) -> [u8] {
+    data[r.start..r.end()]
+}
+
+/// Bitmask wrapper for JVM class, field, method, inner class, parameter, and module access flags.
+@derive(Copy, Eq, Show)
+pub struct AccessFlags {
+    /// Raw 16-bit flag word.
+    pub bits: u16,
+}
+
+/// Wrap raw 16-bit flags without masking.
+@inline(always)
+pub fn AccessFlags.new(bits: u16) -> AccessFlags {
+    AccessFlags { bits }
+}
+
+/// Wrap raw 16-bit flags truncated to `mask`.
+@inline(always)
+pub fn AccessFlags.masked(bits: u16, mask: u16) -> AccessFlags {
+    AccessFlags { bits: bits & mask }
+}
+
+/// Returns `true` if all bits in `flag` are set.
+@inline(always)
+pub fn AccessFlags.has(f: AccessFlags, flag: u16) -> bool {
+    (f.bits & flag) == flag
+}
+
+@inline(always)
+pub fn AccessFlags.is_public(f: AccessFlags) -> bool { (f.bits & ACC_PUBLIC) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_private(f: AccessFlags) -> bool { (f.bits & ACC_PRIVATE) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_protected(f: AccessFlags) -> bool { (f.bits & ACC_PROTECTED) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_static(f: AccessFlags) -> bool { (f.bits & ACC_STATIC) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_final(f: AccessFlags) -> bool { (f.bits & ACC_FINAL) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_super(f: AccessFlags) -> bool { (f.bits & ACC_SUPER) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_synchronized(f: AccessFlags) -> bool { (f.bits & ACC_SYNCHRONIZED) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_volatile(f: AccessFlags) -> bool { (f.bits & ACC_VOLATILE) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_bridge(f: AccessFlags) -> bool { (f.bits & ACC_BRIDGE) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_transient(f: AccessFlags) -> bool { (f.bits & ACC_TRANSIENT) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_varargs(f: AccessFlags) -> bool { (f.bits & ACC_VARARGS) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_native(f: AccessFlags) -> bool { (f.bits & ACC_NATIVE) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_interface(f: AccessFlags) -> bool { (f.bits & ACC_INTERFACE) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_abstract(f: AccessFlags) -> bool { (f.bits & ACC_ABSTRACT) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_strict(f: AccessFlags) -> bool { (f.bits & ACC_STRICT) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_synthetic(f: AccessFlags) -> bool { (f.bits & ACC_SYNTHETIC) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_annotation(f: AccessFlags) -> bool { (f.bits & ACC_ANNOTATION) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_enum(f: AccessFlags) -> bool { (f.bits & ACC_ENUM) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_module(f: AccessFlags) -> bool { (f.bits & ACC_MODULE) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_mandated(f: AccessFlags) -> bool { (f.bits & ACC_MANDATED) != 0u16 }
+@inline(always)
+pub fn AccessFlags.is_open(f: AccessFlags) -> bool { (f.bits & ACC_OPEN) != 0u16 }
+
+/// Structured, allocation-free parse and serialization error type for `java_classfile`.
+@derive(Copy, Eq, Show)
+pub enum ParseError {
+    /// File did not begin with `0xCAFEBABE`.
+    InvalidMagic { got: u32 },
+    /// Input ended before the required number of bytes could be read.
+    Truncated { at: u64, needed: u64, available: u64 },
+    /// Extra unread bytes remained after the end of the classfile (JVMS §4.8).
+    TrailingBytes { at: u64, total: u64 },
+    /// Classfile major version was outside the supported range.
+    UnsupportedVersion { major: u16, minor: u16 },
+    /// Unknown or version-disallowed constant pool tag.
+    InvalidConstantTag { tag: u8, cp_index: u16, major: u16 },
+    /// Constant pool index was zero (where non-zero required) or `>= constant_pool_count`.
+    InvalidConstantIndex { index: u16, pool_len: u16 },
+    /// Constant pool entry had an unexpected tag for the reference context.
+    InvalidConstantType { index: u16, expected_tag: u8, got_tag: u8 },
+    /// Constant pool entry referenced itself or formed a cycle.
+    ConstantPoolCycle { index: u16 },
+    /// `CONSTANT_Long` or `CONSTANT_Double` overflowed `constant_pool_count`.
+    ConstantPoolOverflow { cp_index: u16, count: u16 },
+    /// Byte sequence was not valid JVM Modified UTF-8 (CESU-8 with `0xC0 0x80` NUL).
+    InvalidModifiedUtf8 { at: u64 },
+    /// Referenced `CONSTANT_Utf8` entry contained unpaired surrogates / invalid MUTF-8 bytes.
+    InvalidUtf8Entry { index: u16 },
+    /// `CONSTANT_MethodHandle` had `reference_kind` outside `1..=9`.
+    InvalidReferenceKind { kind: u8, cp_index: u16 },
+    /// Invalid or disallowed access flag combination.
+    InvalidAccessFlags { bits: u16 },
+    /// `ACC_MODULE` class violated JVMS §4.1 module-info constraints.
+    InvalidModuleClass,
+    /// Invalid binary class name, unqualified identifier, method name, or module name.
+    InvalidName { at: u64 },
+    /// Invalid JVMS §4.3 field or method descriptor.
+    InvalidDescriptor { at: u64 },
+    /// Invalid JVMS §4.7.9.1 generic class, method, or field signature.
+    InvalidSignature { at: u64 },
+    /// Class declared two fields with identical name and descriptor.
+    DuplicateField { index: u16 },
+    /// Class declared two methods with identical name and descriptor.
+    DuplicateMethod { index: u16 },
+    /// Attribute payload length did not match fixed or parsed byte count.
+    InvalidAttributeLength { expected: u64, actual: u64 },
+    /// Unrecognized JVM bytecode opcode byte.
+    InvalidOpcode { opcode: u8, offset: u64 },
+    /// Disallowed opcode byte following `wide` (`0xC4`).
+    InvalidWideOpcode { opcode: u8, offset: u64 },
+    /// Branch or switch jump offset did not land on an instruction boundary.
+    InvalidJumpTarget { source_offset: u64, target_offset: i64 },
+    /// Malformed `tableswitch` (`low > high` / overflow) or `lookupswitch` (`npairs < 0`).
+    InvalidSwitchTable { offset: u64 },
+    /// Invalid `newarray` primitive type code (must be `4..=11`).
+    InvalidArrayType { atype: u8, offset: u64 },
+    /// Non-zero reserved trailing byte in `invokeinterface` or `invokedynamic`.
+    InvalidZeroByte { offset: u64 },
+    /// Invalid `StackMapTable` frame discriminant (`128..=246`).
+    InvalidStackMapTag { tag: u8, frame_index: u16 },
+    /// Invalid `StackMapTable` `VerificationTypeInfo` tag (must be `0..=8`).
+    InvalidVerificationType { tag: u8 },
+    /// Unrecognized annotation `element_value` tag byte.
+    InvalidAnnotationTag { tag: u8 },
+    /// Unrecognized type annotation `target_type` byte.
+    InvalidTypeAnnotationTarget { target_type: u8 },
+    /// Unrecognized type annotation `type_path_kind` byte.
+    InvalidTypeAnnotationPath { path_kind: u8 },
+    /// `Dynamic`/`InvokeDynamic` referenced out-of-range `BootstrapMethods` index.
+    InvalidBootstrapMethodIndex { index: u16, count: u16 },
+    /// Class used `Dynamic`/`InvokeDynamic` without a `BootstrapMethods` attribute.
+    MissingBootstrapMethods,
+    /// Class declared more than one `BootstrapMethods` attribute while using dynamic constants.
+    DuplicateBootstrapMethods,
+    /// Recursive structure exceeded `MAX_DEPTH`.
+    MaxDepthExceeded { depth: u64 },
+    /// `ClassWriter` encountered an invalid capacity or serialization state.
+    InvalidWriterState,
+}
+
+/// Zero-copy big-endian byte cursor over a `[u8]` classfile slice.
+@derive(Copy, Eq, Show)
+pub struct Reader {
+    /// Current byte offset within the backing slice.
+    pub pos: u64,
+    /// Exclusive end limit within the backing slice.
+    pub end: u64,
+}
+
+/// Create a `Reader` covering the full slice `[0, len)`.
+@inline(always)
+pub fn Reader.new(len: u64) -> Reader {
+    Reader { pos: 0u64, end: len }
+}
+
+/// Create a `Reader` covering `[start, end)`.
+@inline(always)
+pub fn Reader.from_span(start: u64, end: u64) -> Reader {
+    Reader { pos: start, end }
+}
+
+/// Remaining unread bytes before `end`.
+@inline(always)
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.pos <= r.end { r.end - r.pos } else { 0u64 }
+}
+
+/// Returns `true` when `pos == end`.
+@inline(always)
+pub fn Reader.is_eof(r: Reader) -> bool {
+    r.pos >= r.end
+}
+
+/// Read an unsigned 8-bit integer and advance by 1 byte.
+@inline(always)
+pub fn Reader.read_u8(mut r: Reader, data: [u8]) -> u8 fails { ParseError } {
+    if r.end - r.pos < 1u64 {
+        fail .Truncated { at: r.pos, needed: 1u64, available: r.end - r.pos }
+    }
+    let v: u8 = data[r.pos]
+    r.pos = r.pos + 1u64
+    v
+}
+
+/// Read a signed 8-bit integer and advance by 1 byte.
+@inline(always)
+pub fn Reader.read_i8(mut r: Reader, data: [u8]) -> i8 fails { ParseError } {
+    r.read_u8(data)?.to_i8()
+}
+
+/// Read a big-endian unsigned 16-bit integer and advance by 2 bytes.
+@inline(always)
+pub fn Reader.read_u16(mut r: Reader, data: [u8]) -> u16 fails { ParseError } {
+    if r.end - r.pos < 2u64 {
+        fail .Truncated { at: r.pos, needed: 2u64, available: r.end - r.pos }
+    }
+    let v: u16 = std.bytes.load_u16_be(data, r.pos)
+    r.pos = r.pos + 2u64
+    v
+}
+
+/// Read a big-endian signed 16-bit integer and advance by 2 bytes.
+@inline(always)
+pub fn Reader.read_i16(mut r: Reader, data: [u8]) -> i16 fails { ParseError } {
+    if r.end - r.pos < 2u64 {
+        fail .Truncated { at: r.pos, needed: 2u64, available: r.end - r.pos }
+    }
+    let v: i16 = std.bytes.load_i16_be(data, r.pos)
+    r.pos = r.pos + 2u64
+    v
+}
+
+/// Read a big-endian unsigned 32-bit integer and advance by 4 bytes.
+@inline(always)
+pub fn Reader.read_u32(mut r: Reader, data: [u8]) -> u32 fails { ParseError } {
+    if r.end - r.pos < 4u64 {
+        fail .Truncated { at: r.pos, needed: 4u64, available: r.end - r.pos }
+    }
+    let v: u32 = std.bytes.load_u32_be(data, r.pos)
+    r.pos = r.pos + 4u64
+    v
+}
+
+/// Read a big-endian signed 32-bit integer and advance by 4 bytes.
+@inline(always)
+pub fn Reader.read_i32(mut r: Reader, data: [u8]) -> i32 fails { ParseError } {
+    if r.end - r.pos < 4u64 {
+        fail .Truncated { at: r.pos, needed: 4u64, available: r.end - r.pos }
+    }
+    let v: i32 = std.bytes.load_i32_be(data, r.pos)
+    r.pos = r.pos + 4u64
+    v
+}
+
+/// Read a big-endian unsigned 64-bit integer and advance by 8 bytes.
+@inline(always)
+pub fn Reader.read_u64(mut r: Reader, data: [u8]) -> u64 fails { ParseError } {
+    if r.end - r.pos < 8u64 {
+        fail .Truncated { at: r.pos, needed: 8u64, available: r.end - r.pos }
+    }
+    let v: u64 = std.bytes.load_u64_be(data, r.pos)
+    r.pos = r.pos + 8u64
+    v
+}
+
+/// Read a big-endian signed 64-bit integer and advance by 8 bytes.
+@inline(always)
+pub fn Reader.read_i64(mut r: Reader, data: [u8]) -> i64 fails { ParseError } {
+    if r.end - r.pos < 8u64 {
+        fail .Truncated { at: r.pos, needed: 8u64, available: r.end - r.pos }
+    }
+    let v: i64 = std.bytes.load_i64_be(data, r.pos)
+    r.pos = r.pos + 8u64
+    v
+}
+
+/// Consume `len` bytes and return a zero-copy `ByteRange` referencing them.
+@inline(always)
+pub fn Reader.read_range(mut r: Reader, len: u64) -> ByteRange fails { ParseError } {
+    if r.end - r.pos < len {
+        fail .Truncated { at: r.pos, needed: len, available: r.end - r.pos }
+    }
+    let start: u64 = r.pos
+    r.pos = r.pos + len
+    ByteRange { start, len }
+}

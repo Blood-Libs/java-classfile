@@ -1,0 +1,235 @@
+/// Classfile validation, duplicate member checks, `ClassWriter` round-trip tests, and
+/// `std.Tape` property & trap-free fuzz tests.
+namespace java_classfile
+
+test "classfile: rejects bad magic, trailing bytes, duplicate field/method, invalid <init>/<clinit>" {
+    // 1. Bad magic
+    let bad_magic: [u8; 8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0u8, 0u8, 0u8, 61u8]
+    let r_m: Result<ClassFile, ParseError> = try parse_class(bad_magic)
+    assert r_m is .Err(.InvalidMagic { got: 0xDEAD_BEEFu32 })
+
+    // 2. Trailing bytes rejected (JVMS §4.8)
+    let w: ClassWriter = ClassWriter.new(61u16, 0u16)
+    w.set_header(ACC_PUBLIC, "demo/Clean", "java/lang/Object")?
+    let good: Vec<u8> = w.to_bytes()?
+    let trailing: Vec<u8> = good.clone()
+    trailing.push(0x00u8)
+    let r_tr: Result<ClassFile, ParseError> = try parse_class(trailing.view_of())
+    assert r_tr is .Err(.TrailingBytes { .. })
+
+    // 3. Truncated at every prefix of a valid classfile must return Truncated (never trap!)
+    let cut: u64 = 0u64
+    while cut < good.len() {
+        let prefix: [u8] = good.view_of()[0u64..cut]
+        let r_pre: Result<ClassFile, ParseError> = try parse_class(prefix)
+        assert r_pre is .Err(.Truncated { .. })
+        cut = cut + 1u64
+    }
+
+    // 4. Duplicate field rejected
+    let wd: ClassWriter = ClassWriter.new(61u16, 0u16)
+    wd.set_header(ACC_PUBLIC, "demo/DupField", "java/lang/Object")?
+    wd.add_field(ACC_PRIVATE, "x", "I", [])?
+    wd.add_field(ACC_PUBLIC, "x", "I", [])?
+    let df_bytes: Vec<u8> = wd.to_bytes()?
+    let r_df: Result<ClassFile, ParseError> = try parse_class(df_bytes.view_of())
+    assert r_df is .Err(.DuplicateField { index: 1u16 })
+
+    // 5. Duplicate method rejected
+    let wm: ClassWriter = ClassWriter.new(61u16, 0u16)
+    wm.set_header(ACC_PUBLIC, "demo/DupMethod", "java/lang/Object")?
+    wm.add_method(ACC_PUBLIC, "foo", "(I)V", [])?
+    wm.add_method(ACC_PRIVATE, "foo", "(I)V", [])?
+    let dm_bytes: Vec<u8> = wm.to_bytes()?
+    let r_dm: Result<ClassFile, ParseError> = try parse_class(dm_bytes.view_of())
+    assert r_dm is .Err(.DuplicateMethod { index: 1u16 })
+
+    // 6. <init> in interface rejected; non-void <init> in class rejected
+    let wi: ClassWriter = ClassWriter.new(61u16, 0u16)
+    wi.set_header(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, "demo/Iface", "java/lang/Object")?
+    wi.add_method(ACC_PUBLIC, "<init>", "()V", [])?
+    let wi_bytes: Vec<u8> = wi.to_bytes()?
+    let r_wi: Result<ClassFile, ParseError> = try parse_class(wi_bytes.view_of())
+    assert r_wi is .Err(.InvalidName { .. })
+
+    let winit: ClassWriter = ClassWriter.new(61u16, 0u16)
+    winit.set_header(ACC_PUBLIC, "demo/BadInit", "java/lang/Object")?
+    winit.add_method(ACC_PUBLIC, "<init>", "()I", [])?
+    let winit_bytes: Vec<u8> = winit.to_bytes()?
+    let r_winit: Result<ClassFile, ParseError> = try parse_class(winit_bytes.view_of())
+    assert r_winit is .Err(.InvalidDescriptor { .. })
+
+    // 7. Missing BootstrapMethods when InvokeDynamic is present
+    let wbsm: ClassWriter = ClassWriter.new(61u16, 0u16)
+    wbsm.set_header(ACC_PUBLIC, "demo/NoBsm", "java/lang/Object")?
+    let _ = wbsm.add_invoke_dynamic(0u16, "run", "()V")?
+    let wbsm_bytes: Vec<u8> = wbsm.to_bytes()?
+    let r_bsm: Result<ClassFile, ParseError> = try parse_class(wbsm_bytes.view_of())
+    assert r_bsm is .Err(.MissingBootstrapMethods)
+
+    // 8. ParseOptions with parse_bytecode = false skips bytecode disassembly
+    let wopt: ClassWriter = ClassWriter.new(61u16, 0u16)
+    wopt.set_header(ACC_PUBLIC, "demo/OptSkip", "java/lang/Object")?
+    let ma: Vec<RawAttribute> = Vec.new()
+    ma.push(wopt.make_code(0u16, 1u16, [0xB1u8], [], [])?)
+    wopt.add_method(ACC_PUBLIC, "noop", "()V", move ma)?
+    let opt_bytes: Vec<u8> = wopt.to_bytes()?
+    let cf_no_bc: ClassFile = parse_class_with_options(
+        opt_bytes.view_of(),
+        ParseOptions { parse_bytecode: false, check_version: true },
+    )?
+    match cf_no_bc.methods[0u64].attributes[0u64].data {
+        .Code(c) => assert c.bytecode.is_none(),
+        _ => assert false,
+    }
+}
+
+test "classfile: large field/method count (>32) triggers O(n log n) duplicate check cleanly" {
+    let w: ClassWriter = ClassWriter.new(61u16, 0u16)
+    w.set_header(ACC_PUBLIC | ACC_SUPER, "demo/ManyMembers", "java/lang/Object")?
+    let i: u64 = 0u64
+    while i < 40u64 {
+        w.add_field(ACC_PRIVATE, "field_$i", "I", [])?
+        w.add_method(ACC_PUBLIC, "method_$i", "()V", [])?
+        i = i + 1u64
+    }
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    assert cf.fields.len() == 40u64
+    assert cf.methods.len() == 40u64
+
+    // Adding a duplicate after 40 entries must be caught by the sorted checker
+    w.add_field(ACC_PUBLIC, "field_17", "I", [])?
+    let bad_bytes: Vec<u8> = w.to_bytes()?
+    let r_dup: Result<ClassFile, ParseError> = try parse_class(bad_bytes.view_of())
+    assert r_dup is .Err(.DuplicateField { .. })
+}
+
+// --- std.Tape property and fuzz tests ---
+
+test "tape: Modified UTF-8 encode -> decode round-trip across ASCII, NUL, BMP, and supplementary scalars" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.pick(24u64)
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        let kind: u64 = t.pick(4u64)
+        if kind == 0u64 {
+            // Printable ASCII
+            let ch: u32 = 32u32 + t.pick(95u64).to_u32()
+            std.text.push_scalar(mut s, ch)
+        } else if kind == 1u64 {
+            // NUL byte
+            std.text.push_scalar(mut s, 0u32)
+        } else if kind == 2u64 {
+            // BMP non-surrogate (U+0080..U+D7FF)
+            let cp: u32 = 0x0080u32 + t.pick(0xD700u64).to_u32()
+            std.text.push_scalar(mut s, cp)
+        } else {
+            // Supplementary plane (U+10000..U+10FFFF)
+            let cp: u32 = 0x10000u32 + t.pick(0x100000u64).to_u32()
+            std.text.push_scalar(mut s, cp)
+        }
+        i = i + 1u64
+    }
+    let encoded: Vec<u8> = encode_mutf8(s)
+    assert is_valid_mutf8(encoded.view_of())
+    let decoded: str = decode_mutf8(encoded.view_of())?
+    assert decoded == s
+}
+
+test "tape: ClassWriter -> parse_class -> write_class exact byte round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let major: u16 = 55u16 + t.pick(11u64).to_u16()
+    let w: ClassWriter = ClassWriter.new(major, 0u16)
+    w.set_header(ACC_PUBLIC | ACC_SUPER, "fuzz/GenClass", "java/lang/Object")?
+
+    let n_fields: u64 = t.pick(6u64)
+    let fi: u64 = 0u64
+    while fi < n_fields {
+        let iv: i32 = t.pick(100000u64).to_i32() - 50000i32
+        let c_idx: u16 = w.add_integer(iv)?
+        let fattrs: Vec<RawAttribute> = Vec.new()
+        fattrs.push(w.make_constant_value(c_idx)?)
+        w.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "f_$fi", "I", move fattrs)?
+        fi = fi + 1u64
+    }
+
+    let n_methods: u64 = 1u64 + t.pick(4u64)
+    let mi: u64 = 0u64
+    while mi < n_methods {
+        let push_val: u8 = t.pick(127u64).to_u8()
+        let code: [u8; 3] = [0x10u8, push_val, 0xACu8] // bipush N; ireturn
+        let mattrs: Vec<RawAttribute> = Vec.new()
+        mattrs.push(w.make_code(1u16, 1u16, code, [], [])?)
+        w.add_method(ACC_PUBLIC | ACC_STATIC, "m_$mi", "()I", move mattrs)?
+        mi = mi + 1u64
+    }
+
+    w.add_source_file("GenClass.java")?
+    let raw: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(raw.view_of())?
+    assert cf.major_version == major
+    assert cf.fields.len() == n_fields
+    assert cf.methods.len() == n_methods
+    let roundtrip: Vec<u8> = write_class(cf, raw.view_of())
+    assert std.bytes.eq(roundtrip.view_of(), raw.view_of())
+}
+
+test "tape: arbitrary and mutated classfile bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity(len + 8u64)
+    if t.pick(2u64) == 0u64 {
+        // Prefix with valid magic + v61 header to probe deeper into CP/attributes
+        buf.push(0xCAu8); buf.push(0xFEu8); buf.push(0xBAu8); buf.push(0xBEu8)
+        buf.push(0x00u8); buf.push(0x00u8); buf.push(0x00u8); buf.push(0x3Du8)
+    }
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.pick(256u64).to_u8())
+        i = i + 1u64
+    }
+    let parsed_or_rejected: bool = try {
+        let _ = parse_class(buf.view_of())?
+        true
+    } catch {
+        ParseError.InvalidMagic { .. }
+        | ParseError.Truncated { .. }
+        | ParseError.TrailingBytes { .. }
+        | ParseError.UnsupportedVersion { .. }
+        | ParseError.InvalidConstantTag { .. }
+        | ParseError.InvalidConstantIndex { .. }
+        | ParseError.InvalidConstantType { .. }
+        | ParseError.ConstantPoolCycle { .. }
+        | ParseError.ConstantPoolOverflow { .. }
+        | ParseError.InvalidModifiedUtf8 { .. }
+        | ParseError.InvalidUtf8Entry { .. }
+        | ParseError.InvalidReferenceKind { .. }
+        | ParseError.InvalidAccessFlags { .. }
+        | ParseError.InvalidModuleClass
+        | ParseError.InvalidName { .. }
+        | ParseError.InvalidDescriptor { .. }
+        | ParseError.InvalidSignature { .. }
+        | ParseError.DuplicateField { .. }
+        | ParseError.DuplicateMethod { .. }
+        | ParseError.InvalidAttributeLength { .. }
+        | ParseError.InvalidOpcode { .. }
+        | ParseError.InvalidWideOpcode { .. }
+        | ParseError.InvalidJumpTarget { .. }
+        | ParseError.InvalidSwitchTable { .. }
+        | ParseError.InvalidArrayType { .. }
+        | ParseError.InvalidZeroByte { .. }
+        | ParseError.InvalidStackMapTag { .. }
+        | ParseError.InvalidVerificationType { .. }
+        | ParseError.InvalidAnnotationTag { .. }
+        | ParseError.InvalidTypeAnnotationTarget { .. }
+        | ParseError.InvalidTypeAnnotationPath { .. }
+        | ParseError.InvalidBootstrapMethodIndex { .. }
+        | ParseError.MissingBootstrapMethods
+        | ParseError.DuplicateBootstrapMethods
+        | ParseError.MaxDepthExceeded { .. }
+        | ParseError.InvalidWriterState => true,
+    }
+    assert parsed_or_rejected
+}

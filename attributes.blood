@@ -1,0 +1,1174 @@
+/// Complete JVMS §4.7 Attributes parser covering all standard Java SE 21 classfile attributes:
+/// `ConstantValue`, `Code`, `StackMapTable`, `Exceptions`, `InnerClasses`, `EnclosingMethod`,
+/// `Synthetic`, `Signature`, `SourceFile`, `SourceDebugExtension`, `LineNumberTable`,
+/// `LocalVariableTable`, `LocalVariableTypeTable`, `Deprecated`, `RuntimeVisibleAnnotations`,
+/// `RuntimeInvisibleAnnotations`, `RuntimeVisibleParameterAnnotations`,
+/// `RuntimeInvisibleParameterAnnotations`, `RuntimeVisibleTypeAnnotations`,
+/// `RuntimeInvisibleTypeAnnotations`, `AnnotationDefault`, `BootstrapMethods`,
+/// `MethodParameters`, `Module`, `ModulePackages`, `ModuleMainClass`, `NestHost`,
+/// `NestMembers`, `PermittedSubclasses`, `Record`, and `Unknown`.
+namespace java_classfile
+
+/// Single entry in the `Code` attribute's `exception_table` (JVMS §4.7.3).
+@derive(Copy, Eq, Show)
+pub struct ExceptionHandler {
+    pub start_pc: u16,
+    pub end_pc: u16,
+    pub handler_pc: u16,
+    /// Constant pool `CONSTANT_Class` index (`0` means catch-all / `finally`).
+    pub catch_type_index: u16,
+}
+
+/// Parsed `Code` attribute payload (JVMS §4.7.3).
+@derive(Eq, Show)
+pub struct CodeAttribute {
+    pub max_stack: u16,
+    pub max_locals: u16,
+    /// Zero-copy byte span of the raw JVM bytecode array in the input classfile.
+    pub code: ByteRange,
+    /// Disassembled bytecode (populated when `ParseOptions.parse_bytecode` is `true`).
+    pub bytecode: Option<ByteCode>,
+    pub exception_table: Vec<ExceptionHandler>,
+    pub attributes: Vec<Attribute>,
+}
+
+/// `StackMapTable` verification type entry (JVMS §4.7.4 `verification_type_info`).
+@derive(Copy, Eq, Show)
+pub enum VerificationType {
+    Top,
+    Integer,
+    Float,
+    Double,
+    Long,
+    Null,
+    UninitializedThis,
+    /// `ITEM_Object` (tag 7): `class_index` points to `CONSTANT_Class`.
+    Object { class_index: u16 },
+    /// `ITEM_Uninitialized` (tag 8): bytecode `offset` of the corresponding `new` instruction.
+    Uninitialized { offset: u16 },
+}
+
+/// All 7 JVMS §4.7.4 `StackMapTable` frame encodings.
+@derive(Eq, Show)
+pub enum StackMapFrame {
+    /// `same_frame` (tags `0..=63`).
+    Same { offset_delta: u16 },
+    /// `same_locals_1_stack_item_frame` (tags `64..=127`).
+    SameLocals1StackItem { offset_delta: u16, stack: VerificationType },
+    /// `same_locals_1_stack_item_frame_extended` (tag `247`).
+    SameLocals1StackItemExtended { offset_delta: u16, stack: VerificationType },
+    /// `chop_frame` (tags `248..=250`, `chop_count = 251 - tag`, i.e. `1..=3`).
+    Chop { offset_delta: u16, chop_count: u8 },
+    /// `same_frame_extended` (tag `251`).
+    SameExtended { offset_delta: u16 },
+    /// `append_frame` (tags `252..=254`, `1..=3` appended locals).
+    Append { offset_delta: u16, locals: Vec<VerificationType> },
+    /// `full_frame` (tag `255`).
+    Full { offset_delta: u16, locals: Vec<VerificationType>, stack: Vec<VerificationType> },
+}
+
+/// Single entry in the `InnerClasses` attribute (JVMS §4.7.6).
+@derive(Copy, Eq, Show)
+pub struct InnerClassInfo {
+    pub inner_class_index: u16,
+    /// `0` if not a member of an enclosing class.
+    pub outer_class_index: u16,
+    /// `0` for anonymous classes.
+    pub inner_name_index: u16,
+    pub access_flags: AccessFlags,
+}
+
+/// Single entry in the `LineNumberTable` attribute (JVMS §4.7.12).
+@derive(Copy, Eq, Show)
+pub struct LineNumberEntry {
+    pub start_pc: u16,
+    pub line_number: u16,
+}
+
+/// Single entry in the `LocalVariableTable` attribute (JVMS §4.7.13).
+@derive(Copy, Eq, Show)
+pub struct LocalVariableEntry {
+    pub start_pc: u16,
+    pub length: u16,
+    pub name_index: u16,
+    pub descriptor_index: u16,
+    pub index: u16,
+}
+
+/// Single entry in the `LocalVariableTypeTable` attribute (JVMS §4.7.14).
+@derive(Copy, Eq, Show)
+pub struct LocalVariableTypeEntry {
+    pub start_pc: u16,
+    pub length: u16,
+    pub name_index: u16,
+    pub signature_index: u16,
+    pub index: u16,
+}
+
+/// Annotation `element_value` (JVMS §4.7.16.1).
+@derive(Eq, Show)
+pub enum ElementValue {
+    /// `'B'` -> `CONSTANT_Integer` CP index.
+    Byte(u16),
+    /// `'C'` -> `CONSTANT_Integer` CP index.
+    Char(u16),
+    /// `'D'` -> `CONSTANT_Double` CP index.
+    Double(u16),
+    /// `'F'` -> `CONSTANT_Float` CP index.
+    Float(u16),
+    /// `'I'` -> `CONSTANT_Integer` CP index.
+    Int(u16),
+    /// `'J'` -> `CONSTANT_Long` CP index.
+    Long(u16),
+    /// `'S'` -> `CONSTANT_Integer` CP index.
+    Short(u16),
+    /// `'Z'` -> `CONSTANT_Integer` CP index.
+    Boolean(u16),
+    /// `'s'` -> `CONSTANT_Utf8` CP index.
+    String(u16),
+    /// `'e'` -> enum field descriptor + enum constant name (`CONSTANT_Utf8` indices).
+    Enum { type_name_index: u16, const_name_index: u16 },
+    /// `'c'` -> return descriptor (`CONSTANT_Utf8` index).
+    Class(u16),
+    /// `'@'` -> nested annotation.
+    AnnotationValue(Box<Annotation>),
+    /// `'['` -> array of element values.
+    ArrayValue(Vec<ElementValue>),
+}
+
+/// Name-value pair inside an `Annotation` (JVMS §4.7.16).
+@derive(Eq, Show)
+pub struct AnnotationElement {
+    pub name_index: u16,
+    pub value: ElementValue,
+}
+
+/// Single JVM annotation (JVMS §4.7.16).
+@derive(Eq, Show)
+pub struct Annotation {
+    /// `CONSTANT_Utf8` index of the annotation field descriptor.
+    pub type_index: u16,
+    pub elements: Vec<AnnotationElement>,
+}
+
+/// Parameter annotation list entry (JVMS §4.7.18 / §4.7.19).
+@derive(Eq, Show)
+pub struct ParameterAnnotation {
+    pub annotations: Vec<Annotation>,
+}
+
+/// Local variable scope entry for type annotations targeting local variables (`0x40`/`0x41`).
+@derive(Copy, Eq, Show)
+pub struct LocalVarTargetEntry {
+    pub start_pc: u16,
+    pub length: u16,
+    pub index: u16,
+}
+
+/// Type annotation `target_info` (JVMS §4.7.20.1).
+@derive(Eq, Show)
+pub enum TypeAnnotationTarget {
+    TypeParameter { target_type: u8, index: u8 },
+    Supertype { index: u16 },
+    TypeParameterBound { target_type: u8, type_parameter_index: u8, bound_index: u8 },
+    Empty { target_type: u8 },
+    FormalParameter { index: u8 },
+    Throws { index: u16 },
+    LocalVar { target_type: u8, entries: Vec<LocalVarTargetEntry> },
+    Catch { exception_table_index: u16 },
+    Offset { target_type: u8, offset: u16 },
+    TypeArgument { target_type: u8, offset: u16, type_argument_index: u8 },
+}
+
+/// Type annotation `type_path_kind` (JVMS §4.7.20.2).
+@derive(Copy, Eq, Show)
+pub enum TypePathKind {
+    DeeperArray,
+    DeeperNested,
+    WildcardTypeArgument,
+    TypeArgument,
+}
+
+/// Type annotation `type_path` step (JVMS §4.7.20.2).
+@derive(Copy, Eq, Show)
+pub struct TypePathEntry {
+    pub kind: TypePathKind,
+    pub argument_index: u8,
+}
+
+/// Single JVMS §4.7.20 type annotation.
+@derive(Eq, Show)
+pub struct TypeAnnotation {
+    pub target: TypeAnnotationTarget,
+    pub target_path: Vec<TypePathEntry>,
+    pub annotation: Annotation,
+}
+
+/// Single entry in the `BootstrapMethods` attribute (JVMS §4.7.23).
+@derive(Eq, Show)
+pub struct BootstrapMethod {
+    /// Constant pool `CONSTANT_MethodHandle` index.
+    pub method_ref: u16,
+    /// Constant pool indices of static bootstrap arguments.
+    pub arguments: Vec<u16>,
+}
+
+/// Single entry in the `MethodParameters` attribute (JVMS §4.7.24).
+@derive(Copy, Eq, Show)
+pub struct MethodParameter {
+    /// `0` if parameter has no name, else `CONSTANT_Utf8` unqualified name index.
+    pub name_index: u16,
+    pub access_flags: AccessFlags,
+}
+
+/// `Module` attribute `requires` entry (JVMS §4.7.25).
+@derive(Copy, Eq, Show)
+pub struct ModuleRequire {
+    pub module_index: u16,
+    pub flags: AccessFlags,
+    /// `0` if no version recorded.
+    pub version_index: u16,
+}
+
+/// `Module` attribute `exports` entry (JVMS §4.7.25).
+@derive(Eq, Show)
+pub struct ModuleExport {
+    pub package_index: u16,
+    pub flags: AccessFlags,
+    pub exports_to: Vec<u16>,
+}
+
+/// `Module` attribute `opens` entry (JVMS §4.7.25).
+@derive(Eq, Show)
+pub struct ModuleOpen {
+    pub package_index: u16,
+    pub flags: AccessFlags,
+    pub opens_to: Vec<u16>,
+}
+
+/// `Module` attribute `provides` entry (JVMS §4.7.25).
+@derive(Eq, Show)
+pub struct ModuleProvide {
+    pub service_class_index: u16,
+    pub with_class_indices: Vec<u16>,
+}
+
+/// Parsed Java 9+ `Module` attribute (JVMS §4.7.25).
+@derive(Eq, Show)
+pub struct ModuleAttribute {
+    pub name_index: u16,
+    pub access_flags: AccessFlags,
+    /// `0` if no version recorded.
+    pub version_index: u16,
+    pub module_requires: Vec<ModuleRequire>,
+    pub exports: Vec<ModuleExport>,
+    pub opens: Vec<ModuleOpen>,
+    pub uses: Vec<u16>,
+    pub provides: Vec<ModuleProvide>,
+}
+
+/// Single entry in the Java 16+ `Record` attribute (JVMS §4.7.30).
+@derive(Eq, Show)
+pub struct RecordComponent {
+    pub name_index: u16,
+    pub descriptor_index: u16,
+    pub attributes: Vec<Attribute>,
+}
+
+/// Parsed attribute payload covering all JVMS SE 21 standard attributes plus `Unknown`.
+@derive(Eq, Show)
+pub enum AttributeData {
+    ConstantValue(u16),
+    Code(CodeAttribute),
+    StackMapTable(Vec<StackMapFrame>),
+    Exceptions(Vec<u16>),
+    InnerClasses(Vec<InnerClassInfo>),
+    EnclosingMethod { class_index: u16, method_index: u16 },
+    Synthetic,
+    Signature(u16),
+    SourceFile(u16),
+    SourceDebugExtension(ByteRange),
+    LineNumberTable(Vec<LineNumberEntry>),
+    LocalVariableTable(Vec<LocalVariableEntry>),
+    LocalVariableTypeTable(Vec<LocalVariableTypeEntry>),
+    Deprecated,
+    RuntimeVisibleAnnotations(Vec<Annotation>),
+    RuntimeInvisibleAnnotations(Vec<Annotation>),
+    RuntimeVisibleParameterAnnotations(Vec<ParameterAnnotation>),
+    RuntimeInvisibleParameterAnnotations(Vec<ParameterAnnotation>),
+    RuntimeVisibleTypeAnnotations(Vec<TypeAnnotation>),
+    RuntimeInvisibleTypeAnnotations(Vec<TypeAnnotation>),
+    AnnotationDefault(ElementValue),
+    BootstrapMethods(Vec<BootstrapMethod>),
+    MethodParameters(Vec<MethodParameter>),
+    Module(ModuleAttribute),
+    ModulePackages(Vec<u16>),
+    ModuleMainClass(u16),
+    NestHost(u16),
+    NestMembers(Vec<u16>),
+    PermittedSubclasses(Vec<u16>),
+    Record(Vec<RecordComponent>),
+    Unknown { name_index: u16, data: ByteRange },
+}
+
+/// A parsed `attribute_info` entry (JVMS §4.7).
+@derive(Eq, Show)
+pub struct Attribute {
+    /// Constant pool `CONSTANT_Utf8` index of the attribute name.
+    pub name_index: u16,
+    /// Parsed attribute payload.
+    pub data: AttributeData,
+}
+
+priv fn ensure_attr_len(actual: u64, expected: u64) fails { ParseError } {
+    if actual != expected {
+        fail .InvalidAttributeLength { expected, actual }
+    }
+}
+
+priv fn read_verification_type(mut r: Reader, data: [u8], cp: ConstantPool) -> VerificationType fails { ParseError } {
+    let tag: u8 = r.read_u8(data)?
+    match tag {
+        0u8 => .Top,
+        1u8 => .Integer,
+        2u8 => .Float,
+        3u8 => .Double,
+        4u8 => .Long,
+        5u8 => .Null,
+        6u8 => .UninitializedThis,
+        7u8 => {
+            let class_index: u16 = r.read_u16(data)?
+            cp.expect_class(class_index)?
+            .Object { class_index }
+        },
+        8u8 => {
+            let offset: u16 = r.read_u16(data)?
+            .Uninitialized { offset }
+        },
+        _ => fail .InvalidVerificationType { tag },
+    }
+}
+
+priv fn read_stack_map_table(mut r: Reader, data: [u8], cp: ConstantPool) -> Vec<StackMapFrame> fails { ParseError } {
+    let count: u64 = r.read_u16(data)?.to_u64()
+    if count > r.remaining() {
+        fail .Truncated { at: r.pos, needed: count, available: r.remaining() }
+    }
+    let frames: Vec<StackMapFrame> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let tag: u8 = r.read_u8(data)?
+        if tag <= 63u8 {
+            frames.push(.Same { offset_delta: tag.to_u16() })
+        } else if tag <= 127u8 {
+            let stack: VerificationType = read_verification_type(mut r, data, cp)?
+            frames.push(.SameLocals1StackItem { offset_delta: (tag - 64u8).to_u16(), stack })
+        } else if tag == 247u8 {
+            let offset_delta: u16 = r.read_u16(data)?
+            let stack: VerificationType = read_verification_type(mut r, data, cp)?
+            frames.push(.SameLocals1StackItemExtended { offset_delta, stack })
+        } else if tag >= 248u8 && tag <= 250u8 {
+            let offset_delta: u16 = r.read_u16(data)?
+            frames.push(.Chop { offset_delta, chop_count: 251u8 - tag })
+        } else if tag == 251u8 {
+            let offset_delta: u16 = r.read_u16(data)?
+            frames.push(.SameExtended { offset_delta })
+        } else if tag >= 252u8 && tag <= 254u8 {
+            let offset_delta: u16 = r.read_u16(data)?
+            let k_count: u64 = (tag - 251u8).to_u64()
+            let locals: Vec<VerificationType> = Vec.with_capacity(k_count)
+            let j: u64 = 0u64
+            while j < k_count {
+                locals.push(read_verification_type(mut r, data, cp)?)
+                j = j + 1u64
+            }
+            frames.push(.Append { offset_delta, locals })
+        } else if tag == 255u8 {
+            let offset_delta: u16 = r.read_u16(data)?
+            let n_locals: u64 = r.read_u16(data)?.to_u64()
+            if n_locals > r.remaining() {
+                fail .Truncated { at: r.pos, needed: n_locals, available: r.remaining() }
+            }
+            let locals: Vec<VerificationType> = Vec.with_capacity(n_locals)
+            let j: u64 = 0u64
+            while j < n_locals {
+                locals.push(read_verification_type(mut r, data, cp)?)
+                j = j + 1u64
+            }
+            let n_stack: u64 = r.read_u16(data)?.to_u64()
+            if n_stack > r.remaining() {
+                fail .Truncated { at: r.pos, needed: n_stack, available: r.remaining() }
+            }
+            let stack: Vec<VerificationType> = Vec.with_capacity(n_stack)
+            let k: u64 = 0u64
+            while k < n_stack {
+                stack.push(read_verification_type(mut r, data, cp)?)
+                k = k + 1u64
+            }
+            frames.push(.Full { offset_delta, locals, stack })
+        } else {
+            fail .InvalidStackMapTag { tag, frame_index: i.to_u16() }
+        }
+        i = i + 1u64
+    }
+    frames
+}
+
+priv fn read_element_value(mut r: Reader, data: [u8], cp: ConstantPool, depth: u64) -> ElementValue fails { ParseError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let tag: u8 = r.read_u8(data)?
+    match tag {
+        0x42u8 => { let idx: u16 = r.read_u16(data)?; cp.expect_integer(idx)?; .Byte(idx) },
+        0x43u8 => { let idx: u16 = r.read_u16(data)?; cp.expect_integer(idx)?; .Char(idx) },
+        0x44u8 => { let idx: u16 = r.read_u16(data)?; cp.expect_double(idx)?; .Double(idx) },
+        0x46u8 => { let idx: u16 = r.read_u16(data)?; cp.expect_float(idx)?; .Float(idx) },
+        0x49u8 => { let idx: u16 = r.read_u16(data)?; cp.expect_integer(idx)?; .Int(idx) },
+        0x4Au8 => { let idx: u16 = r.read_u16(data)?; cp.expect_long(idx)?; .Long(idx) },
+        0x53u8 => { let idx: u16 = r.read_u16(data)?; cp.expect_integer(idx)?; .Short(idx) },
+        0x5Au8 => { let idx: u16 = r.read_u16(data)?; cp.expect_integer(idx)?; .Boolean(idx) },
+        0x73u8 => { let idx: u16 = r.read_u16(data)?; cp.expect_utf8(idx)?; .String(idx) },
+        0x65u8 => {
+            let type_name_index: u16 = r.read_u16(data)?
+            let type_b: [u8] = cp.utf8_bytes(type_name_index, data)?
+            if !is_field_descriptor_bytes(type_b) {
+                fail .InvalidDescriptor { at: r.pos - 2u64 }
+            }
+            let const_name_index: u16 = r.read_u16(data)?
+            cp.expect_utf8(const_name_index)?
+            .Enum { type_name_index, const_name_index }
+        },
+        0x63u8 => {
+            let idx: u16 = r.read_u16(data)?
+            let desc_b: [u8] = cp.utf8_bytes(idx, data)?
+            if !is_return_descriptor_bytes(desc_b) {
+                fail .InvalidDescriptor { at: r.pos - 2u64 }
+            }
+            .Class(idx)
+        },
+        0x40u8 => {
+            let ann: Annotation = read_annotation(mut r, data, cp, depth + 1u64)?
+            .AnnotationValue(Box.new(move ann))
+        },
+        0x5Bu8 => {
+            let count: u64 = r.read_u16(data)?.to_u64()
+            if count > r.remaining() {
+                fail .Truncated { at: r.pos, needed: count, available: r.remaining() }
+            }
+            let vals: Vec<ElementValue> = Vec.with_capacity(count)
+            let i: u64 = 0u64
+            while i < count {
+                vals.push(read_element_value(mut r, data, cp, depth + 1u64)?)
+                i = i + 1u64
+            }
+            .ArrayValue(vals)
+        },
+        _ => fail .InvalidAnnotationTag { tag },
+    }
+}
+
+priv fn read_annotation(mut r: Reader, data: [u8], cp: ConstantPool, depth: u64) -> Annotation fails { ParseError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let type_index: u16 = r.read_u16(data)?
+    let type_b: [u8] = cp.utf8_bytes(type_index, data)?
+    if !is_field_descriptor_bytes(type_b) {
+        fail .InvalidDescriptor { at: r.pos - 2u64 }
+    }
+    let count: u64 = r.read_u16(data)?.to_u64()
+    if count > (r.remaining() / 3u64) {
+        fail .Truncated { at: r.pos, needed: count * 3u64, available: r.remaining() }
+    }
+    let elements: Vec<AnnotationElement> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let name_index: u16 = r.read_u16(data)?
+        cp.expect_utf8(name_index)?
+        let value: ElementValue = read_element_value(mut r, data, cp, depth + 1u64)?
+        elements.push(AnnotationElement { name_index, value })
+        i = i + 1u64
+    }
+    Annotation { type_index, elements }
+}
+
+priv fn read_annotations(mut r: Reader, data: [u8], cp: ConstantPool, depth: u64) -> Vec<Annotation> fails { ParseError } {
+    let count: u64 = r.read_u16(data)?.to_u64()
+    if count > (r.remaining() >> 2u64) {
+        fail .Truncated { at: r.pos, needed: count * 4u64, available: r.remaining() }
+    }
+    let out: Vec<Annotation> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(read_annotation(mut r, data, cp, depth + 1u64)?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn read_parameter_annotations(mut r: Reader, data: [u8], cp: ConstantPool, depth: u64) -> Vec<ParameterAnnotation> fails { ParseError } {
+    let count: u64 = r.read_u8(data)?.to_u64()
+    let out: Vec<ParameterAnnotation> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let annotations: Vec<Annotation> = read_annotations(mut r, data, cp, depth)?
+        out.push(ParameterAnnotation { annotations })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn read_type_annotations(mut r: Reader, data: [u8], cp: ConstantPool, depth: u64) -> Vec<TypeAnnotation> fails { ParseError } {
+    let count: u64 = r.read_u16(data)?.to_u64()
+    if count > (r.remaining() >> 2u64) {
+        fail .Truncated { at: r.pos, needed: count * 4u64, available: r.remaining() }
+    }
+    let out: Vec<TypeAnnotation> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let tt: u8 = r.read_u8(data)?
+        let target: TypeAnnotationTarget = if tt == 0x00u8 || tt == 0x01u8 {
+            .TypeParameter { target_type: tt, index: r.read_u8(data)? }
+        } else if tt == 0x10u8 {
+            .Supertype { index: r.read_u16(data)? }
+        } else if tt == 0x11u8 || tt == 0x12u8 {
+            let tp_idx: u8 = r.read_u8(data)?
+            let b_idx: u8 = r.read_u8(data)?
+            .TypeParameterBound { target_type: tt, type_parameter_index: tp_idx, bound_index: b_idx }
+        } else if tt >= 0x13u8 && tt <= 0x15u8 {
+            .Empty { target_type: tt }
+        } else if tt == 0x16u8 {
+            .FormalParameter { index: r.read_u8(data)? }
+        } else if tt == 0x17u8 {
+            .Throws { index: r.read_u16(data)? }
+        } else if tt == 0x40u8 || tt == 0x41u8 {
+            let lv_count: u64 = r.read_u16(data)?.to_u64()
+            if lv_count > (r.remaining() / 6u64) {
+                fail .Truncated { at: r.pos, needed: lv_count * 6u64, available: r.remaining() }
+            }
+            let entries: Vec<LocalVarTargetEntry> = Vec.with_capacity(lv_count)
+            let j: u64 = 0u64
+            while j < lv_count {
+                let start_pc: u16 = r.read_u16(data)?
+                let length: u16 = r.read_u16(data)?
+                let index: u16 = r.read_u16(data)?
+                entries.push(LocalVarTargetEntry { start_pc, length, index })
+                j = j + 1u64
+            }
+            .LocalVar { target_type: tt, entries }
+        } else if tt == 0x42u8 {
+            .Catch { exception_table_index: r.read_u16(data)? }
+        } else if tt >= 0x43u8 && tt <= 0x46u8 {
+            .Offset { target_type: tt, offset: r.read_u16(data)? }
+        } else if tt >= 0x47u8 && tt <= 0x4Bu8 {
+            let offset: u16 = r.read_u16(data)?
+            let type_argument_index: u8 = r.read_u8(data)?
+            .TypeArgument { target_type: tt, offset, type_argument_index }
+        } else {
+            fail .InvalidTypeAnnotationTarget { target_type: tt }
+        }
+
+        let path_len: u64 = r.read_u8(data)?.to_u64()
+        let target_path: Vec<TypePathEntry> = Vec.with_capacity(path_len)
+        let j: u64 = 0u64
+        while j < path_len {
+            let pk_byte: u8 = r.read_u8(data)?
+            let kind: TypePathKind = match pk_byte {
+                0u8 => .DeeperArray,
+                1u8 => .DeeperNested,
+                2u8 => .WildcardTypeArgument,
+                3u8 => .TypeArgument,
+                _ => fail .InvalidTypeAnnotationPath { path_kind: pk_byte },
+            }
+            let argument_index: u8 = r.read_u8(data)?
+            target_path.push(TypePathEntry { kind, argument_index })
+            j = j + 1u64
+        }
+
+        let annotation: Annotation = read_annotation(mut r, data, cp, depth + 1u64)?
+        out.push(TypeAnnotation { target, target_path, annotation })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn read_code_attr(
+    mut r: Reader,
+    data: [u8],
+    cp: ConstantPool,
+    parse_bytecode: bool,
+    depth: u64,
+) -> CodeAttribute fails { ParseError } {
+    let max_stack: u16 = r.read_u16(data)?
+    let max_locals: u16 = r.read_u16(data)?
+    let code_len: u64 = r.read_u32(data)?.to_u64()
+    let code_range: ByteRange = r.read_range(code_len)?
+
+    let exc_count: u64 = r.read_u16(data)?.to_u64()
+    if exc_count > (r.remaining() >> 3u64) {
+        fail .Truncated { at: r.pos, needed: exc_count * 8u64, available: r.remaining() }
+    }
+    let exception_table: Vec<ExceptionHandler> = Vec.with_capacity(exc_count)
+    let i: u64 = 0u64
+    while i < exc_count {
+        let start_pc: u16 = r.read_u16(data)?
+        let end_pc: u16 = r.read_u16(data)?
+        let handler_pc: u16 = r.read_u16(data)?
+        let catch_type_index: u16 = r.read_u16(data)?
+        cp.expect_class_opt(catch_type_index)?
+        exception_table.push(ExceptionHandler { start_pc, end_pc, handler_pc, catch_type_index })
+        i = i + 1u64
+    }
+
+    let sub_attrs: Vec<Attribute> = read_attributes(mut r, data, cp, parse_bytecode, depth + 1u64)?
+    let bc: Option<ByteCode> = if parse_bytecode {
+        let code_slice: [u8] = data[code_range.start..code_range.end()]
+        .Some(disassemble_bytecode(code_slice, cp)?)
+    } else {
+        .None
+    }
+
+    CodeAttribute {
+        max_stack,
+        max_locals,
+        code: code_range,
+        bytecode: bc,
+        exception_table,
+        attributes: sub_attrs,
+    }
+}
+
+priv fn read_module_attr(mut r: Reader, data: [u8], cp: ConstantPool) -> ModuleAttribute fails { ParseError } {
+    let name_index: u16 = r.read_u16(data)?
+    cp.expect_module(name_index)?
+    let raw_flags: u16 = r.read_u16(data)?
+    if (raw_flags & MODULE_ACCESS_MASK) != raw_flags {
+        fail .InvalidAccessFlags { bits: raw_flags }
+    }
+    let access_flags: AccessFlags = AccessFlags.new(raw_flags)
+    let version_index: u16 = r.read_u16(data)?
+    cp.expect_utf8_opt(version_index)?
+
+    let req_count: u64 = r.read_u16(data)?.to_u64()
+    if req_count > (r.remaining() / 6u64) {
+        fail .Truncated { at: r.pos, needed: req_count * 6u64, available: r.remaining() }
+    }
+    let module_requires: Vec<ModuleRequire> = Vec.with_capacity(req_count)
+    let i: u64 = 0u64
+    while i < req_count {
+        let module_index: u16 = r.read_u16(data)?
+        cp.expect_module(module_index)?
+        let rf: u16 = r.read_u16(data)?
+        if (rf & MODULE_REQUIRES_MASK) != rf {
+            fail .InvalidAccessFlags { bits: rf }
+        }
+        let ver_idx: u16 = r.read_u16(data)?
+        cp.expect_utf8_opt(ver_idx)?
+        module_requires.push(ModuleRequire { module_index, flags: AccessFlags.new(rf), version_index: ver_idx })
+        i = i + 1u64
+    }
+
+    let exp_count: u64 = r.read_u16(data)?.to_u64()
+    let exports: Vec<ModuleExport> = Vec.with_capacity(exp_count)
+    i = 0u64
+    while i < exp_count {
+        let package_index: u16 = r.read_u16(data)?
+        cp.expect_package(package_index)?
+        let ef: u16 = r.read_u16(data)?
+        if (ef & MODULE_EXPORTS_MASK) != ef {
+            fail .InvalidAccessFlags { bits: ef }
+        }
+        let to_count: u64 = r.read_u16(data)?.to_u64()
+        if to_count > (r.remaining() >> 1u64) {
+            fail .Truncated { at: r.pos, needed: to_count * 2u64, available: r.remaining() }
+        }
+        let exports_to: Vec<u16> = Vec.with_capacity(to_count)
+        let j: u64 = 0u64
+        while j < to_count {
+            let m_idx: u16 = r.read_u16(data)?
+            cp.expect_module(m_idx)?
+            exports_to.push(m_idx)
+            j = j + 1u64
+        }
+        exports.push(ModuleExport { package_index, flags: AccessFlags.new(ef), exports_to })
+        i = i + 1u64
+    }
+
+    let open_count: u64 = r.read_u16(data)?.to_u64()
+    let opens: Vec<ModuleOpen> = Vec.with_capacity(open_count)
+    i = 0u64
+    while i < open_count {
+        let package_index: u16 = r.read_u16(data)?
+        cp.expect_package(package_index)?
+        let of: u16 = r.read_u16(data)?
+        if (of & MODULE_OPENS_MASK) != of {
+            fail .InvalidAccessFlags { bits: of }
+        }
+        let to_count: u64 = r.read_u16(data)?.to_u64()
+        if to_count > (r.remaining() >> 1u64) {
+            fail .Truncated { at: r.pos, needed: to_count * 2u64, available: r.remaining() }
+        }
+        let opens_to: Vec<u16> = Vec.with_capacity(to_count)
+        let j: u64 = 0u64
+        while j < to_count {
+            let m_idx: u16 = r.read_u16(data)?
+            cp.expect_module(m_idx)?
+            opens_to.push(m_idx)
+            j = j + 1u64
+        }
+        opens.push(ModuleOpen { package_index, flags: AccessFlags.new(of), opens_to })
+        i = i + 1u64
+    }
+
+    let uses_count: u64 = r.read_u16(data)?.to_u64()
+    if uses_count > (r.remaining() >> 1u64) {
+        fail .Truncated { at: r.pos, needed: uses_count * 2u64, available: r.remaining() }
+    }
+    let uses: Vec<u16> = Vec.with_capacity(uses_count)
+    i = 0u64
+    while i < uses_count {
+        let c_idx: u16 = r.read_u16(data)?
+        cp.expect_class(c_idx)?
+        uses.push(c_idx)
+        i = i + 1u64
+    }
+
+    let prov_count: u64 = r.read_u16(data)?.to_u64()
+    let provides: Vec<ModuleProvide> = Vec.with_capacity(prov_count)
+    i = 0u64
+    while i < prov_count {
+        let service_class_index: u16 = r.read_u16(data)?
+        cp.expect_class(service_class_index)?
+        let with_count: u64 = r.read_u16(data)?.to_u64()
+        if with_count > (r.remaining() >> 1u64) {
+            fail .Truncated { at: r.pos, needed: with_count * 2u64, available: r.remaining() }
+        }
+        let with_class_indices: Vec<u16> = Vec.with_capacity(with_count)
+        let j: u64 = 0u64
+        while j < with_count {
+            let w_idx: u16 = r.read_u16(data)?
+            cp.expect_class(w_idx)?
+            with_class_indices.push(w_idx)
+            j = j + 1u64
+        }
+        provides.push(ModuleProvide { service_class_index, with_class_indices })
+        i = i + 1u64
+    }
+
+    ModuleAttribute {
+        name_index,
+        access_flags,
+        version_index,
+        module_requires,
+        exports,
+        opens,
+        uses,
+        provides,
+    }
+}
+
+priv fn read_u16_class_list(mut r: Reader, data: [u8], cp: ConstantPool) -> Vec<u16> fails { ParseError } {
+    let count: u64 = r.read_u16(data)?.to_u64()
+    if count > (r.remaining() >> 1u64) {
+        fail .Truncated { at: r.pos, needed: count * 2u64, available: r.remaining() }
+    }
+    let out: Vec<u16> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let idx: u16 = r.read_u16(data)?
+        cp.expect_class(idx)?
+        out.push(idx)
+        i = i + 1u64
+    }
+    out
+}
+
+/// Fast zero-allocation attribute name classification by length + leading byte before byte equality.
+priv fn classify_attr_name(name: [u8]) -> u8 {
+    let len: u64 = name.len()
+    if len == 4u64 && std.bytes.eq(name, "Code") { return 2u8 }
+    if len == 6u64 {
+        if std.bytes.eq(name, "Module") { return 24u8 }
+        if std.bytes.eq(name, "Record") { return 30u8 }
+        return 0u8
+    }
+    if len == 8u64 && std.bytes.eq(name, "NestHost") { return 27u8 }
+    if len == 9u64 {
+        if std.bytes.eq(name, "Signature") { return 8u8 }
+        if std.bytes.eq(name, "Synthetic") { return 7u8 }
+        return 0u8
+    }
+    if len == 10u64 {
+        if std.bytes.eq(name, "SourceFile") { return 9u8 }
+        if std.bytes.eq(name, "Exceptions") { return 4u8 }
+        if std.bytes.eq(name, "Deprecated") { return 14u8 }
+        return 0u8
+    }
+    if len == 11u64 && std.bytes.eq(name, "NestMembers") { return 28u8 }
+    if len == 12u64 && std.bytes.eq(name, "InnerClasses") { return 5u8 }
+    if len == 13u64 {
+        if std.bytes.eq(name, "StackMapTable") { return 3u8 }
+        if std.bytes.eq(name, "ConstantValue") { return 1u8 }
+        return 0u8
+    }
+    if len == 14u64 && std.bytes.eq(name, "ModulePackages") { return 25u8 }
+    if len == 15u64 {
+        if std.bytes.eq(name, "LineNumberTable") { return 11u8 }
+        if std.bytes.eq(name, "EnclosingMethod") { return 6u8 }
+        if std.bytes.eq(name, "ModuleMainClass") { return 26u8 }
+        return 0u8
+    }
+    if len == 16u64 {
+        if std.bytes.eq(name, "BootstrapMethods") { return 22u8 }
+        if std.bytes.eq(name, "MethodParameters") { return 23u8 }
+        return 0u8
+    }
+    if len == 17u64 && std.bytes.eq(name, "AnnotationDefault") { return 21u8 }
+    if len == 18u64 && std.bytes.eq(name, "LocalVariableTable") { return 12u8 }
+    if len == 19u64 && std.bytes.eq(name, "PermittedSubclasses") { return 29u8 }
+    if len == 20u64 && std.bytes.eq(name, "SourceDebugExtension") { return 10u8 }
+    if len == 22u64 && std.bytes.eq(name, "LocalVariableTypeTable") { return 13u8 }
+    if len == 25u64 && std.bytes.eq(name, "RuntimeVisibleAnnotations") { return 15u8 }
+    if len == 27u64 && std.bytes.eq(name, "RuntimeInvisibleAnnotations") { return 16u8 }
+    if len == 29u64 && std.bytes.eq(name, "RuntimeVisibleTypeAnnotations") { return 19u8 }
+    if len == 31u64 && std.bytes.eq(name, "RuntimeInvisibleTypeAnnotations") { return 20u8 }
+    if len == 34u64 && std.bytes.eq(name, "RuntimeVisibleParameterAnnotations") { return 17u8 }
+    if len == 36u64 && std.bytes.eq(name, "RuntimeInvisibleParameterAnnotations") { return 18u8 }
+    0u8
+}
+
+/// Read an `attributes_count` + `attribute_info[attributes_count]` table with depth limit `MAX_DEPTH`.
+pub fn read_attributes(
+    mut r: Reader,
+    data: [u8],
+    cp: ConstantPool,
+    parse_bytecode: bool,
+    depth: u64,
+) -> Vec<Attribute> fails { ParseError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let count: u64 = r.read_u16(data)?.to_u64()
+    if count > (r.remaining() / 6u64) {
+        fail .Truncated { at: r.pos, needed: count * 6u64, available: r.remaining() }
+    }
+    let attrs: Vec<Attribute> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let name_index: u16 = r.read_u16(data)?
+        let name_b: [u8] = cp.utf8_bytes(name_index, data)?
+        let kind: u8 = classify_attr_name(name_b)
+        let attr_len: u64 = r.read_u32(data)?.to_u64()
+        let payload_range: ByteRange = r.read_range(attr_len)?
+        let sub: Reader = Reader.from_span(payload_range.start, payload_range.end())
+
+        let attr_data: AttributeData = match kind {
+            1u8 => {
+                // ConstantValue
+                ensure_attr_len(attr_len, 2u64)?
+                let val_idx: u16 = sub.read_u16(data)?
+                cp.expect_literal_constant(val_idx)?
+                .ConstantValue(val_idx)
+            },
+            2u8 => {
+                // Code
+                .Code(read_code_attr(mut sub, data, cp, parse_bytecode, depth)?)
+            },
+            3u8 => {
+                // StackMapTable
+                .StackMapTable(read_stack_map_table(mut sub, data, cp)?)
+            },
+            4u8 => {
+                // Exceptions
+                .Exceptions(read_u16_class_list(mut sub, data, cp)?)
+            },
+            5u8 => {
+                // InnerClasses
+                let ic_count: u64 = sub.read_u16(data)?.to_u64()
+                if ic_count > (sub.remaining() >> 3u64) {
+                    fail .Truncated { at: sub.pos, needed: ic_count * 8u64, available: sub.remaining() }
+                }
+                let list: Vec<InnerClassInfo> = Vec.with_capacity(ic_count)
+                let j: u64 = 0u64
+                while j < ic_count {
+                    let inner_class_index: u16 = sub.read_u16(data)?
+                    cp.expect_class(inner_class_index)?
+                    let outer_class_index: u16 = sub.read_u16(data)?
+                    cp.expect_class_opt(outer_class_index)?
+                    let inner_name_index: u16 = sub.read_u16(data)?
+                    cp.expect_utf8_opt(inner_name_index)?
+                    let flags: AccessFlags = AccessFlags.masked(sub.read_u16(data)?, INNER_CLASS_ACCESS_MASK)
+                    list.push(InnerClassInfo {
+                        inner_class_index,
+                        outer_class_index,
+                        inner_name_index,
+                        access_flags: flags,
+                    })
+                    j = j + 1u64
+                }
+                .InnerClasses(list)
+            },
+            6u8 => {
+                // EnclosingMethod
+                ensure_attr_len(attr_len, 4u64)?
+                let class_index: u16 = sub.read_u16(data)?
+                cp.expect_class(class_index)?
+                let method_index: u16 = sub.read_u16(data)?
+                cp.expect_name_and_type_opt(method_index)?
+                .EnclosingMethod { class_index, method_index }
+            },
+            7u8 => {
+                // Synthetic
+                ensure_attr_len(attr_len, 0u64)?
+                .Synthetic
+            },
+            8u8 => {
+                // Signature
+                ensure_attr_len(attr_len, 2u64)?
+                let sig_idx: u16 = sub.read_u16(data)?
+                cp.expect_utf8(sig_idx)?
+                .Signature(sig_idx)
+            },
+            9u8 => {
+                // SourceFile
+                ensure_attr_len(attr_len, 2u64)?
+                let sf_idx: u16 = sub.read_u16(data)?
+                cp.expect_utf8(sf_idx)?
+                .SourceFile(sf_idx)
+            },
+            10u8 => {
+                // SourceDebugExtension
+                let raw_s: [u8] = data[payload_range.start..payload_range.end()]
+                if !is_valid_mutf8(raw_s) {
+                    fail .InvalidModifiedUtf8 { at: payload_range.start }
+                }
+                sub.pos = sub.end
+                .SourceDebugExtension(payload_range)
+            },
+            11u8 => {
+                // LineNumberTable
+                let ln_count: u64 = sub.read_u16(data)?.to_u64()
+                if ln_count > (sub.remaining() >> 2u64) {
+                    fail .Truncated { at: sub.pos, needed: ln_count * 4u64, available: sub.remaining() }
+                }
+                let list: Vec<LineNumberEntry> = Vec.with_capacity(ln_count)
+                let j: u64 = 0u64
+                while j < ln_count {
+                    let start_pc: u16 = sub.read_u16(data)?
+                    let line_number: u16 = sub.read_u16(data)?
+                    list.push(LineNumberEntry { start_pc, line_number })
+                    j = j + 1u64
+                }
+                .LineNumberTable(list)
+            },
+            12u8 => {
+                // LocalVariableTable
+                let lv_count: u64 = sub.read_u16(data)?.to_u64()
+                if lv_count > (sub.remaining() / 10u64) {
+                    fail .Truncated { at: sub.pos, needed: lv_count * 10u64, available: sub.remaining() }
+                }
+                let list: Vec<LocalVariableEntry> = Vec.with_capacity(lv_count)
+                let j: u64 = 0u64
+                while j < lv_count {
+                    let start_pc: u16 = sub.read_u16(data)?
+                    let length: u16 = sub.read_u16(data)?
+                    let v_name_idx: u16 = sub.read_u16(data)?
+                    let v_name_b: [u8] = cp.utf8_bytes(v_name_idx, data)?
+                    if !is_unqualified_name_bytes(v_name_b) {
+                        fail .InvalidName { at: sub.pos - 2u64 }
+                    }
+                    let v_desc_idx: u16 = sub.read_u16(data)?
+                    let v_desc_b: [u8] = cp.utf8_bytes(v_desc_idx, data)?
+                    if !is_field_descriptor_bytes(v_desc_b) {
+                        fail .InvalidDescriptor { at: sub.pos - 2u64 }
+                    }
+                    let index: u16 = sub.read_u16(data)?
+                    list.push(LocalVariableEntry {
+                        start_pc,
+                        length,
+                        name_index: v_name_idx,
+                        descriptor_index: v_desc_idx,
+                        index,
+                    })
+                    j = j + 1u64
+                }
+                .LocalVariableTable(list)
+            },
+            13u8 => {
+                // LocalVariableTypeTable
+                let lvt_count: u64 = sub.read_u16(data)?.to_u64()
+                if lvt_count > (sub.remaining() / 10u64) {
+                    fail .Truncated { at: sub.pos, needed: lvt_count * 10u64, available: sub.remaining() }
+                }
+                let list: Vec<LocalVariableTypeEntry> = Vec.with_capacity(lvt_count)
+                let j: u64 = 0u64
+                while j < lvt_count {
+                    let start_pc: u16 = sub.read_u16(data)?
+                    let length: u16 = sub.read_u16(data)?
+                    let v_name_idx: u16 = sub.read_u16(data)?
+                    let v_name_b: [u8] = cp.utf8_bytes(v_name_idx, data)?
+                    if !is_unqualified_name_bytes(v_name_b) {
+                        fail .InvalidName { at: sub.pos - 2u64 }
+                    }
+                    let sig_idx: u16 = sub.read_u16(data)?
+                    cp.expect_utf8(sig_idx)?
+                    let index: u16 = sub.read_u16(data)?
+                    list.push(LocalVariableTypeEntry {
+                        start_pc,
+                        length,
+                        name_index: v_name_idx,
+                        signature_index: sig_idx,
+                        index,
+                    })
+                    j = j + 1u64
+                }
+                .LocalVariableTypeTable(list)
+            },
+            14u8 => {
+                // Deprecated
+                ensure_attr_len(attr_len, 0u64)?
+                .Deprecated
+            },
+            15u8 => .RuntimeVisibleAnnotations(read_annotations(mut sub, data, cp, depth)?),
+            16u8 => .RuntimeInvisibleAnnotations(read_annotations(mut sub, data, cp, depth)?),
+            17u8 => .RuntimeVisibleParameterAnnotations(read_parameter_annotations(mut sub, data, cp, depth)?),
+            18u8 => .RuntimeInvisibleParameterAnnotations(read_parameter_annotations(mut sub, data, cp, depth)?),
+            19u8 => .RuntimeVisibleTypeAnnotations(read_type_annotations(mut sub, data, cp, depth)?),
+            20u8 => .RuntimeInvisibleTypeAnnotations(read_type_annotations(mut sub, data, cp, depth)?),
+            21u8 => .AnnotationDefault(read_element_value(mut sub, data, cp, depth + 1u64)?),
+            22u8 => {
+                // BootstrapMethods
+                let bsm_count: u64 = sub.read_u16(data)?.to_u64()
+                if bsm_count > (sub.remaining() >> 2u64) {
+                    fail .Truncated { at: sub.pos, needed: bsm_count * 4u64, available: sub.remaining() }
+                }
+                let list: Vec<BootstrapMethod> = Vec.with_capacity(bsm_count)
+                let j: u64 = 0u64
+                while j < bsm_count {
+                    let method_ref: u16 = sub.read_u16(data)?
+                    cp.expect_method_handle(method_ref)?
+                    let arg_count: u64 = sub.read_u16(data)?.to_u64()
+                    if arg_count > (sub.remaining() >> 1u64) {
+                        fail .Truncated { at: sub.pos, needed: arg_count * 2u64, available: sub.remaining() }
+                    }
+                    let arguments: Vec<u16> = Vec.with_capacity(arg_count)
+                    let k: u64 = 0u64
+                    while k < arg_count {
+                        let arg_idx: u16 = sub.read_u16(data)?
+                        cp.expect_bootstrap_arg(arg_idx)?
+                        arguments.push(arg_idx)
+                        k = k + 1u64
+                    }
+                    list.push(BootstrapMethod { method_ref, arguments })
+                    j = j + 1u64
+                }
+                .BootstrapMethods(list)
+            },
+            23u8 => {
+                // MethodParameters
+                let mp_count: u64 = sub.read_u8(data)?.to_u64()
+                if mp_count > (sub.remaining() >> 2u64) {
+                    fail .Truncated { at: sub.pos, needed: mp_count * 4u64, available: sub.remaining() }
+                }
+                let list: Vec<MethodParameter> = Vec.with_capacity(mp_count)
+                let j: u64 = 0u64
+                while j < mp_count {
+                    let p_name_idx: u16 = sub.read_u16(data)?
+                    if p_name_idx != 0u16 {
+                        let p_name_b: [u8] = cp.utf8_bytes(p_name_idx, data)?
+                        if !is_unqualified_name_bytes(p_name_b) {
+                            fail .InvalidName { at: sub.pos - 2u64 }
+                        }
+                    }
+                    let p_flags: u16 = sub.read_u16(data)?
+                    if (p_flags & METHOD_PARAM_ACCESS_MASK) != p_flags {
+                        fail .InvalidAccessFlags { bits: p_flags }
+                    }
+                    list.push(MethodParameter {
+                        name_index: p_name_idx,
+                        access_flags: AccessFlags.new(p_flags),
+                    })
+                    j = j + 1u64
+                }
+                .MethodParameters(list)
+            },
+            24u8 => .Module(read_module_attr(mut sub, data, cp)?),
+            25u8 => {
+                // ModulePackages
+                let pkg_count: u64 = sub.read_u16(data)?.to_u64()
+                if pkg_count > (sub.remaining() >> 1u64) {
+                    fail .Truncated { at: sub.pos, needed: pkg_count * 2u64, available: sub.remaining() }
+                }
+                let pkgs: Vec<u16> = Vec.with_capacity(pkg_count)
+                let j: u64 = 0u64
+                while j < pkg_count {
+                    let p_idx: u16 = sub.read_u16(data)?
+                    cp.expect_package(p_idx)?
+                    pkgs.push(p_idx)
+                    j = j + 1u64
+                }
+                .ModulePackages(pkgs)
+            },
+            26u8 => {
+                // ModuleMainClass
+                ensure_attr_len(attr_len, 2u64)?
+                let c_idx: u16 = sub.read_u16(data)?
+                cp.expect_class(c_idx)?
+                .ModuleMainClass(c_idx)
+            },
+            27u8 => {
+                // NestHost
+                ensure_attr_len(attr_len, 2u64)?
+                let c_idx: u16 = sub.read_u16(data)?
+                cp.expect_class(c_idx)?
+                .NestHost(c_idx)
+            },
+            28u8 => .NestMembers(read_u16_class_list(mut sub, data, cp)?),
+            29u8 => .PermittedSubclasses(read_u16_class_list(mut sub, data, cp)?),
+            30u8 => {
+                // Record
+                let rec_count: u64 = sub.read_u16(data)?.to_u64()
+                if rec_count > (sub.remaining() / 6u64) {
+                    fail .Truncated { at: sub.pos, needed: rec_count * 6u64, available: sub.remaining() }
+                }
+                let comps: Vec<RecordComponent> = Vec.with_capacity(rec_count)
+                let j: u64 = 0u64
+                while j < rec_count {
+                    let r_name_idx: u16 = sub.read_u16(data)?
+                    let r_name_b: [u8] = cp.utf8_bytes(r_name_idx, data)?
+                    if !is_unqualified_name_bytes(r_name_b) {
+                        fail .InvalidName { at: sub.pos - 2u64 }
+                    }
+                    let r_desc_idx: u16 = sub.read_u16(data)?
+                    let r_desc_b: [u8] = cp.utf8_bytes(r_desc_idx, data)?
+                    if !is_field_descriptor_bytes(r_desc_b) {
+                        fail .InvalidDescriptor { at: sub.pos - 2u64 }
+                    }
+                    let r_attrs: Vec<Attribute> = read_attributes(mut sub, data, cp, parse_bytecode, depth + 1u64)?
+                    comps.push(RecordComponent {
+                        name_index: r_name_idx,
+                        descriptor_index: r_desc_idx,
+                        attributes: r_attrs,
+                    })
+                    j = j + 1u64
+                }
+                .Record(comps)
+            },
+            _ => {
+                sub.pos = sub.end
+                .Unknown { name_index, data: payload_range }
+            },
+        }
+
+        if sub.pos != sub.end {
+            fail .InvalidAttributeLength {
+                expected: attr_len,
+                actual: sub.pos - payload_range.start,
+            }
+        }
+        attrs.push(Attribute { name_index, data: attr_data })
+        i = i + 1u64
+    }
+    attrs
+}

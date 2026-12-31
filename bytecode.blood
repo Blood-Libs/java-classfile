@@ -1,0 +1,1101 @@
+/// Complete JVM bytecode disassembler covering all JVMS opcodes `0x00..=0xCA`, `0xFE`, `0xFF`,
+/// including `wide` (format 1 and format 2 `iinc`), 4-byte-aligned `tableswitch` and `lookupswitch`,
+/// strict constant pool reference validation, and branch jump target boundary verification.
+namespace java_classfile
+
+/// Primitive element type operand for `newarray` (`0xBC`, JVMS Table 6.5.newarray-A).
+@derive(Copy, Eq, Show)
+pub enum PrimitiveArrayType {
+    Boolean,
+    Char,
+    Float,
+    Double,
+    Byte,
+    Short,
+    Int,
+    Long,
+}
+
+/// Convert `newarray` `atype` byte (`4..=11`) to `PrimitiveArrayType`.
+pub fn PrimitiveArrayType.from_u8(atype: u8, offset: u64) -> PrimitiveArrayType fails { ParseError } {
+    match atype {
+        4u8 => .Boolean,
+        5u8 => .Char,
+        6u8 => .Float,
+        7u8 => .Double,
+        8u8 => .Byte,
+        9u8 => .Short,
+        10u8 => .Int,
+        11u8 => .Long,
+        _ => fail .InvalidArrayType { atype, offset },
+    }
+}
+
+/// Encode `PrimitiveArrayType` back to its JVMS `atype` byte (`4..=11`).
+pub fn PrimitiveArrayType.to_u8(t: PrimitiveArrayType) -> u8 {
+    match t {
+        .Boolean => 4u8,
+        .Char => 5u8,
+        .Float => 6u8,
+        .Double => 7u8,
+        .Byte => 8u8,
+        .Short => 9u8,
+        .Int => 10u8,
+        .Long => 11u8,
+    }
+}
+
+/// Compact handle into `ByteCode.switch_jumps` for a `tableswitch` (`0xAA`) instruction.
+@derive(Copy, Eq, Show)
+pub struct TableSwitchRef {
+    pub default_offset: i32,
+    pub low: i32,
+    pub high: i32,
+    pub start_index: u32,
+    pub count: u32,
+}
+
+/// Single `(match_key, jump_offset)` pair for a `lookupswitch` (`0xAB`) instruction.
+@derive(Copy, Eq, Show)
+pub struct LookupPair {
+    pub key: i32,
+    pub offset: i32,
+}
+
+/// Compact handle into `ByteCode.lookup_pairs` for a `lookupswitch` (`0xAB`) instruction.
+@derive(Copy, Eq, Show)
+pub struct LookupSwitchRef {
+    pub default_offset: i32,
+    pub start_index: u32,
+    pub count: u32,
+}
+
+/// Decoded canonical JVM opcode with typed operands (compact `@derive(Copy)` — zero heap allocs per instruction).
+@derive(Copy, Eq, Show)
+pub enum Opcode {
+    Nop,
+    AconstNull,
+    IconstM1,
+    Iconst0,
+    Iconst1,
+    Iconst2,
+    Iconst3,
+    Iconst4,
+    Iconst5,
+    Lconst0,
+    Lconst1,
+    Fconst0,
+    Fconst1,
+    Fconst2,
+    Dconst0,
+    Dconst1,
+    Bipush(i8),
+    Sipush(i16),
+    Ldc(u16),
+    LdcW(u16),
+    Ldc2W(u16),
+    Iload(u16),
+    Lload(u16),
+    Fload(u16),
+    Dload(u16),
+    Aload(u16),
+    Iaload,
+    Laload,
+    Faload,
+    Daload,
+    Aaload,
+    Baload,
+    Caload,
+    Saload,
+    Istore(u16),
+    Lstore(u16),
+    Fstore(u16),
+    Dstore(u16),
+    Astore(u16),
+    Iastore,
+    Lastore,
+    Fastore,
+    Dastore,
+    Aastore,
+    Bastore,
+    Castore,
+    Sastore,
+    Pop,
+    Pop2,
+    Dup,
+    DupX1,
+    DupX2,
+    Dup2,
+    Dup2X1,
+    Dup2X2,
+    Swap,
+    Iadd,
+    Ladd,
+    Fadd,
+    Dadd,
+    Isub,
+    Lsub,
+    Fsub,
+    Dsub,
+    Imul,
+    Lmul,
+    Fmul,
+    Dmul,
+    Idiv,
+    Ldiv,
+    Fdiv,
+    Ddiv,
+    Irem,
+    Lrem,
+    Frem,
+    Drem,
+    Ineg,
+    Lneg,
+    Fneg,
+    Dneg,
+    Ishl,
+    Lshl,
+    Ishr,
+    Lshr,
+    Iushr,
+    Lushr,
+    Iand,
+    Land,
+    Ior,
+    Lor,
+    Ixor,
+    Lxor,
+    Iinc { index: u16, delta: i16 },
+    I2l,
+    I2f,
+    I2d,
+    L2i,
+    L2f,
+    L2d,
+    F2i,
+    F2l,
+    F2d,
+    D2i,
+    D2l,
+    D2f,
+    I2b,
+    I2c,
+    I2s,
+    Lcmp,
+    Fcmpl,
+    Fcmpg,
+    Dcmpl,
+    Dcmpg,
+    Ifeq(i32),
+    Ifne(i32),
+    Iflt(i32),
+    Ifge(i32),
+    Ifgt(i32),
+    Ifle(i32),
+    IfIcmpeq(i32),
+    IfIcmpne(i32),
+    IfIcmplt(i32),
+    IfIcmpge(i32),
+    IfIcmpgt(i32),
+    IfIcmple(i32),
+    IfAcmpeq(i32),
+    IfAcmpne(i32),
+    Goto(i32),
+    Jsr(i32),
+    Ret(u16),
+    Tableswitch(TableSwitchRef),
+    Lookupswitch(LookupSwitchRef),
+    Ireturn,
+    Lreturn,
+    Freturn,
+    Dreturn,
+    Areturn,
+    Return,
+    Getstatic(u16),
+    Putstatic(u16),
+    Getfield(u16),
+    Putfield(u16),
+    Invokevirtual(u16),
+    Invokespecial(u16),
+    Invokestatic(u16),
+    Invokeinterface { index: u16, count: u8 },
+    Invokedynamic(u16),
+    New(u16),
+    Newarray(PrimitiveArrayType),
+    Anewarray(u16),
+    Arraylength,
+    Athrow,
+    Checkcast(u16),
+    Instanceof(u16),
+    Monitorenter,
+    Monitorexit,
+    Multianewarray { index: u16, dimensions: u8 },
+    Ifnull(i32),
+    Ifnonnull(i32),
+    Breakpoint,
+    Impdep1,
+    Impdep2,
+}
+
+/// Canonical JVMS opcode tag byte for a decoded `Opcode` (maps shorthand `iload_0..3` and `wide iload`
+/// to `0x15`, `goto_w` to `0xA7`, `jsr_w` to `0xA8`, etc., matching canonical `Opcode` variants).
+pub fn Opcode.canonical_tag(op: Opcode) -> u8 {
+    match op {
+        .Nop => 0x00u8,
+        .AconstNull => 0x01u8,
+        .IconstM1 => 0x02u8,
+        .Iconst0 => 0x03u8,
+        .Iconst1 => 0x04u8,
+        .Iconst2 => 0x05u8,
+        .Iconst3 => 0x06u8,
+        .Iconst4 => 0x07u8,
+        .Iconst5 => 0x08u8,
+        .Lconst0 => 0x09u8,
+        .Lconst1 => 0x0Au8,
+        .Fconst0 => 0x0Bu8,
+        .Fconst1 => 0x0Cu8,
+        .Fconst2 => 0x0Du8,
+        .Dconst0 => 0x0Eu8,
+        .Dconst1 => 0x0Fu8,
+        .Bipush(_) => 0x10u8,
+        .Sipush(_) => 0x11u8,
+        .Ldc(_) => 0x12u8,
+        .LdcW(_) => 0x13u8,
+        .Ldc2W(_) => 0x14u8,
+        .Iload(_) => 0x15u8,
+        .Lload(_) => 0x16u8,
+        .Fload(_) => 0x17u8,
+        .Dload(_) => 0x18u8,
+        .Aload(_) => 0x19u8,
+        .Iaload => 0x2Eu8,
+        .Laload => 0x2Fu8,
+        .Faload => 0x30u8,
+        .Daload => 0x31u8,
+        .Aaload => 0x32u8,
+        .Baload => 0x33u8,
+        .Caload => 0x34u8,
+        .Saload => 0x35u8,
+        .Istore(_) => 0x36u8,
+        .Lstore(_) => 0x37u8,
+        .Fstore(_) => 0x38u8,
+        .Dstore(_) => 0x39u8,
+        .Astore(_) => 0x3Au8,
+        .Iastore => 0x4Fu8,
+        .Lastore => 0x50u8,
+        .Fastore => 0x51u8,
+        .Dastore => 0x52u8,
+        .Aastore => 0x53u8,
+        .Bastore => 0x54u8,
+        .Castore => 0x55u8,
+        .Sastore => 0x56u8,
+        .Pop => 0x57u8,
+        .Pop2 => 0x58u8,
+        .Dup => 0x59u8,
+        .DupX1 => 0x5Au8,
+        .DupX2 => 0x5Bu8,
+        .Dup2 => 0x5Cu8,
+        .Dup2X1 => 0x5Du8,
+        .Dup2X2 => 0x5Eu8,
+        .Swap => 0x5Fu8,
+        .Iadd => 0x60u8,
+        .Ladd => 0x61u8,
+        .Fadd => 0x62u8,
+        .Dadd => 0x63u8,
+        .Isub => 0x64u8,
+        .Lsub => 0x65u8,
+        .Fsub => 0x66u8,
+        .Dsub => 0x67u8,
+        .Imul => 0x68u8,
+        .Lmul => 0x69u8,
+        .Fmul => 0x6Au8,
+        .Dmul => 0x6Bu8,
+        .Idiv => 0x6Cu8,
+        .Ldiv => 0x6Du8,
+        .Fdiv => 0x6Eu8,
+        .Ddiv => 0x6Fu8,
+        .Irem => 0x70u8,
+        .Lrem => 0x71u8,
+        .Frem => 0x72u8,
+        .Drem => 0x73u8,
+        .Ineg => 0x74u8,
+        .Lneg => 0x75u8,
+        .Fneg => 0x76u8,
+        .Dneg => 0x77u8,
+        .Ishl => 0x78u8,
+        .Lshl => 0x79u8,
+        .Ishr => 0x7Au8,
+        .Lshr => 0x7Bu8,
+        .Iushr => 0x7Cu8,
+        .Lushr => 0x7Du8,
+        .Iand => 0x7Eu8,
+        .Land => 0x7Fu8,
+        .Ior => 0x80u8,
+        .Lor => 0x81u8,
+        .Ixor => 0x82u8,
+        .Lxor => 0x83u8,
+        .Iinc { .. } => 0x84u8,
+        .I2l => 0x85u8,
+        .I2f => 0x86u8,
+        .I2d => 0x87u8,
+        .L2i => 0x88u8,
+        .L2f => 0x89u8,
+        .L2d => 0x8Au8,
+        .F2i => 0x8Bu8,
+        .F2l => 0x8Cu8,
+        .F2d => 0x8Du8,
+        .D2i => 0x8Eu8,
+        .D2l => 0x8Fu8,
+        .D2f => 0x90u8,
+        .I2b => 0x91u8,
+        .I2c => 0x92u8,
+        .I2s => 0x93u8,
+        .Lcmp => 0x94u8,
+        .Fcmpl => 0x95u8,
+        .Fcmpg => 0x96u8,
+        .Dcmpl => 0x97u8,
+        .Dcmpg => 0x98u8,
+        .Ifeq(_) => 0x99u8,
+        .Ifne(_) => 0x9Au8,
+        .Iflt(_) => 0x9Bu8,
+        .Ifge(_) => 0x9Cu8,
+        .Ifgt(_) => 0x9Du8,
+        .Ifle(_) => 0x9Eu8,
+        .IfIcmpeq(_) => 0x9Fu8,
+        .IfIcmpne(_) => 0xA0u8,
+        .IfIcmplt(_) => 0xA1u8,
+        .IfIcmpge(_) => 0xA2u8,
+        .IfIcmpgt(_) => 0xA3u8,
+        .IfIcmple(_) => 0xA4u8,
+        .IfAcmpeq(_) => 0xA5u8,
+        .IfAcmpne(_) => 0xA6u8,
+        .Goto(_) => 0xA7u8,
+        .Jsr(_) => 0xA8u8,
+        .Ret(_) => 0xA9u8,
+        .Tableswitch(_) => 0xAAu8,
+        .Lookupswitch(_) => 0xABu8,
+        .Ireturn => 0xACu8,
+        .Lreturn => 0xADu8,
+        .Freturn => 0xAEu8,
+        .Dreturn => 0xAFu8,
+        .Areturn => 0xB0u8,
+        .Return => 0xB1u8,
+        .Getstatic(_) => 0xB2u8,
+        .Putstatic(_) => 0xB3u8,
+        .Getfield(_) => 0xB4u8,
+        .Putfield(_) => 0xB5u8,
+        .Invokevirtual(_) => 0xB6u8,
+        .Invokespecial(_) => 0xB7u8,
+        .Invokestatic(_) => 0xB8u8,
+        .Invokeinterface { .. } => 0xB9u8,
+        .Invokedynamic(_) => 0xBAu8,
+        .New(_) => 0xBBu8,
+        .Newarray(_) => 0xBCu8,
+        .Anewarray(_) => 0xBDu8,
+        .Arraylength => 0xBEu8,
+        .Athrow => 0xBFu8,
+        .Checkcast(_) => 0xC0u8,
+        .Instanceof(_) => 0xC1u8,
+        .Monitorenter => 0xC2u8,
+        .Monitorexit => 0xC3u8,
+        .Multianewarray { .. } => 0xC5u8,
+        .Ifnull(_) => 0xC6u8,
+        .Ifnonnull(_) => 0xC7u8,
+        .Breakpoint => 0xCAu8,
+        .Impdep1 => 0xFEu8,
+        .Impdep2 => 0xFFu8,
+    }
+}
+
+/// Human-readable JVMS mnemonic for a decoded `Opcode`.
+pub fn Opcode.mnemonic(op: Opcode) -> str {
+    match op {
+        .Nop => "nop",
+        .AconstNull => "aconst_null",
+        .IconstM1 => "iconst_m1",
+        .Iconst0 => "iconst_0",
+        .Iconst1 => "iconst_1",
+        .Iconst2 => "iconst_2",
+        .Iconst3 => "iconst_3",
+        .Iconst4 => "iconst_4",
+        .Iconst5 => "iconst_5",
+        .Lconst0 => "lconst_0",
+        .Lconst1 => "lconst_1",
+        .Fconst0 => "fconst_0",
+        .Fconst1 => "fconst_1",
+        .Fconst2 => "fconst_2",
+        .Dconst0 => "dconst_0",
+        .Dconst1 => "dconst_1",
+        .Bipush(_) => "bipush",
+        .Sipush(_) => "sipush",
+        .Ldc(_) => "ldc",
+        .LdcW(_) => "ldc_w",
+        .Ldc2W(_) => "ldc2_w",
+        .Iload(_) => "iload",
+        .Lload(_) => "lload",
+        .Fload(_) => "fload",
+        .Dload(_) => "dload",
+        .Aload(_) => "aload",
+        .Iaload => "iaload",
+        .Laload => "laload",
+        .Faload => "faload",
+        .Daload => "daload",
+        .Aaload => "aaload",
+        .Baload => "baload",
+        .Caload => "caload",
+        .Saload => "saload",
+        .Istore(_) => "istore",
+        .Lstore(_) => "lstore",
+        .Fstore(_) => "fstore",
+        .Dstore(_) => "dstore",
+        .Astore(_) => "astore",
+        .Iastore => "iastore",
+        .Lastore => "lastore",
+        .Fastore => "fastore",
+        .Dastore => "dastore",
+        .Aastore => "aastore",
+        .Bastore => "bastore",
+        .Castore => "castore",
+        .Sastore => "sastore",
+        .Pop => "pop",
+        .Pop2 => "pop2",
+        .Dup => "dup",
+        .DupX1 => "dup_x1",
+        .DupX2 => "dup_x2",
+        .Dup2 => "dup2",
+        .Dup2X1 => "dup2_x1",
+        .Dup2X2 => "dup2_x2",
+        .Swap => "swap",
+        .Iadd => "iadd",
+        .Ladd => "ladd",
+        .Fadd => "fadd",
+        .Dadd => "dadd",
+        .Isub => "isub",
+        .Lsub => "lsub",
+        .Fsub => "fsub",
+        .Dsub => "dsub",
+        .Imul => "imul",
+        .Lmul => "lmul",
+        .Fmul => "fmul",
+        .Dmul => "dmul",
+        .Idiv => "idiv",
+        .Ldiv => "ldiv",
+        .Fdiv => "fdiv",
+        .Ddiv => "ddiv",
+        .Irem => "irem",
+        .Lrem => "lrem",
+        .Frem => "frem",
+        .Drem => "drem",
+        .Ineg => "ineg",
+        .Lneg => "lneg",
+        .Fneg => "fneg",
+        .Dneg => "dneg",
+        .Ishl => "ishl",
+        .Lshl => "lshl",
+        .Ishr => "ishr",
+        .Lshr => "lshr",
+        .Iushr => "iushr",
+        .Lushr => "lushr",
+        .Iand => "iand",
+        .Land => "land",
+        .Ior => "ior",
+        .Lor => "lor",
+        .Ixor => "ixor",
+        .Lxor => "lxor",
+        .Iinc { .. } => "iinc",
+        .I2l => "i2l",
+        .I2f => "i2f",
+        .I2d => "i2d",
+        .L2i => "l2i",
+        .L2f => "l2f",
+        .L2d => "l2d",
+        .F2i => "f2i",
+        .F2l => "f2l",
+        .F2d => "f2d",
+        .D2i => "d2i",
+        .D2l => "d2l",
+        .D2f => "d2f",
+        .I2b => "i2b",
+        .I2c => "i2c",
+        .I2s => "i2s",
+        .Lcmp => "lcmp",
+        .Fcmpl => "fcmpl",
+        .Fcmpg => "fcmpg",
+        .Dcmpl => "dcmpl",
+        .Dcmpg => "dcmpg",
+        .Ifeq(_) => "ifeq",
+        .Ifne(_) => "ifne",
+        .Iflt(_) => "iflt",
+        .Ifge(_) => "ifge",
+        .Ifgt(_) => "ifgt",
+        .Ifle(_) => "ifle",
+        .IfIcmpeq(_) => "if_icmpeq",
+        .IfIcmpne(_) => "if_icmpne",
+        .IfIcmplt(_) => "if_icmplt",
+        .IfIcmpge(_) => "if_icmpge",
+        .IfIcmpgt(_) => "if_icmpgt",
+        .IfIcmple(_) => "if_icmple",
+        .IfAcmpeq(_) => "if_acmpeq",
+        .IfAcmpne(_) => "if_acmpne",
+        .Goto(_) => "goto",
+        .Jsr(_) => "jsr",
+        .Ret(_) => "ret",
+        .Tableswitch(_) => "tableswitch",
+        .Lookupswitch(_) => "lookupswitch",
+        .Ireturn => "ireturn",
+        .Lreturn => "lreturn",
+        .Freturn => "freturn",
+        .Dreturn => "dreturn",
+        .Areturn => "areturn",
+        .Return => "return",
+        .Getstatic(_) => "getstatic",
+        .Putstatic(_) => "putstatic",
+        .Getfield(_) => "getfield",
+        .Putfield(_) => "putfield",
+        .Invokevirtual(_) => "invokevirtual",
+        .Invokespecial(_) => "invokespecial",
+        .Invokestatic(_) => "invokestatic",
+        .Invokeinterface { .. } => "invokeinterface",
+        .Invokedynamic(_) => "invokedynamic",
+        .New(_) => "new",
+        .Newarray(_) => "newarray",
+        .Anewarray(_) => "anewarray",
+        .Arraylength => "arraylength",
+        .Athrow => "athrow",
+        .Checkcast(_) => "checkcast",
+        .Instanceof(_) => "instanceof",
+        .Monitorenter => "monitorenter",
+        .Monitorexit => "monitorexit",
+        .Multianewarray { .. } => "multianewarray",
+        .Ifnull(_) => "ifnull",
+        .Ifnonnull(_) => "ifnonnull",
+        .Breakpoint => "breakpoint",
+        .Impdep1 => "impdep1",
+        .Impdep2 => "impdep2",
+    }
+}
+
+/// A single disassembled JVM instruction at byte `offset` from the start of the `Code` array.
+@derive(Copy, Eq, Show)
+pub struct Instruction {
+    /// Byte offset of the instruction's first opcode byte from start of `code`.
+    pub offset: u32,
+    /// Original raw first opcode byte (`0xC4` for `wide`-prefixed instructions, `0x1A` for `iload_0`, etc.).
+    pub raw_opcode: u8,
+    /// Canonical decoded opcode and operands.
+    pub opcode: Opcode,
+}
+
+/// Disassembled bytecode stream for a `Code` attribute.
+@derive(Eq, Show)
+pub struct ByteCode {
+    /// Instructions strictly ordered by increasing `offset`.
+    pub instructions: Vec<Instruction>,
+    /// Flat backing storage for `tableswitch` jump offsets.
+    pub switch_jumps: Vec<i32>,
+    /// Flat backing storage for `lookupswitch` `(match_key, jump_offset)` pairs.
+    pub lookup_pairs: Vec<LookupPair>,
+}
+
+/// Binary search for the instruction index starting at byte `offset`.
+pub fn ByteCode.get_instruction_index(bc: ByteCode, offset: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = bc.instructions.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let mid_off: u32 = bc.instructions[mid].offset
+        if mid_off == offset {
+            return .Some(mid)
+        }
+        if mid_off < offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Borrow the jump offsets belonging to a `tableswitch` instruction.
+@inline(always)
+pub fn ByteCode.table_jumps(bc: ByteCode, sw: TableSwitchRef) -> [i32] {
+    let start: u64 = sw.start_index.to_u64()
+    let end: u64 = start + sw.count.to_u64()
+    bc.switch_jumps.view_of()[start..end]
+}
+
+/// Borrow the `(key, offset)` pairs belonging to a `lookupswitch` instruction.
+@inline(always)
+pub fn ByteCode.lookup_entries(bc: ByteCode, sw: LookupSwitchRef) -> [LookupPair] {
+    let start: u64 = sw.start_index.to_u64()
+    let end: u64 = start + sw.count.to_u64()
+    bc.lookup_pairs.view_of()[start..end]
+}
+
+priv fn expect_fieldref(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Fieldref { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_FIELDREF, got_tag: e.tag() }
+    }
+}
+
+priv fn expect_methodref(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Methodref { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_METHODREF, got_tag: e.tag() }
+    }
+}
+
+priv fn expect_any_methodref(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Methodref { .. } | .InterfaceMethodref { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_METHODREF, got_tag: e.tag() }
+    }
+}
+
+priv fn expect_iface_methodref(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .InterfaceMethodref { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_INTERFACE_METHODREF, got_tag: e.tag() }
+    }
+}
+
+priv fn expect_invokedynamic(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .InvokeDynamic { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_INVOKE_DYNAMIC, got_tag: e.tag() }
+    }
+}
+
+priv fn validate_jump_target(bc: ByteCode, source_offset: u32, delta: i32) fails { ParseError } {
+    let target: i64 = source_offset.to_i64() + delta.to_i64()
+    if target < 0i64 || target > 0xFFFF_FFFFi64 {
+        fail .InvalidJumpTarget { source_offset: source_offset.to_u64(), target_offset: target }
+    }
+    if bc.get_instruction_index(target.to_u32()).is_none() {
+        fail .InvalidJumpTarget { source_offset: source_offset.to_u64(), target_offset: target }
+    }
+}
+
+/// Disassemble raw JVM bytecode bytes and verify all constant pool references and jump targets.
+pub fn disassemble_bytecode(code: [u8], cp: ConstantPool) -> ByteCode fails { ParseError } {
+    let n: u64 = code.len()
+    let est: u64 = (n >> 1u64) + 1u64
+    let instructions: Vec<Instruction> = Vec.with_capacity(est)
+    let switch_jumps: Vec<i32> = Vec.new()
+    let lookup_pairs: Vec<LookupPair> = Vec.new()
+    let has_jumps: bool = false
+
+    let r: Reader = Reader.new(n)
+    while r.pos < n {
+        let op_off: u64 = r.pos
+        let raw_op: u8 = r.read_u8(code)?
+        let op: Opcode = match raw_op {
+            0x00u8 => .Nop,
+            0x01u8 => .AconstNull,
+            0x02u8 => .IconstM1,
+            0x03u8 => .Iconst0,
+            0x04u8 => .Iconst1,
+            0x05u8 => .Iconst2,
+            0x06u8 => .Iconst3,
+            0x07u8 => .Iconst4,
+            0x08u8 => .Iconst5,
+            0x09u8 => .Lconst0,
+            0x0Au8 => .Lconst1,
+            0x0Bu8 => .Fconst0,
+            0x0Cu8 => .Fconst1,
+            0x0Du8 => .Fconst2,
+            0x0Eu8 => .Dconst0,
+            0x0Fu8 => .Dconst1,
+            0x10u8 => .Bipush(r.read_i8(code)?),
+            0x11u8 => .Sipush(r.read_i16(code)?),
+            0x12u8 => {
+                let idx: u16 = r.read_u8(code)?.to_u16()
+                cp.expect_loadable(idx)?
+                .Ldc(idx)
+            },
+            0x13u8 => {
+                let idx: u16 = r.read_u16(code)?
+                cp.expect_loadable(idx)?
+                .LdcW(idx)
+            },
+            0x14u8 => {
+                let idx: u16 = r.read_u16(code)?
+                cp.expect_loadable(idx)?
+                .Ldc2W(idx)
+            },
+            0x15u8 => .Iload(r.read_u8(code)?.to_u16()),
+            0x16u8 => .Lload(r.read_u8(code)?.to_u16()),
+            0x17u8 => .Fload(r.read_u8(code)?.to_u16()),
+            0x18u8 => .Dload(r.read_u8(code)?.to_u16()),
+            0x19u8 => .Aload(r.read_u8(code)?.to_u16()),
+            0x1Au8 => .Iload(0u16),
+            0x1Bu8 => .Iload(1u16),
+            0x1Cu8 => .Iload(2u16),
+            0x1Du8 => .Iload(3u16),
+            0x1Eu8 => .Lload(0u16),
+            0x1Fu8 => .Lload(1u16),
+            0x20u8 => .Lload(2u16),
+            0x21u8 => .Lload(3u16),
+            0x22u8 => .Fload(0u16),
+            0x23u8 => .Fload(1u16),
+            0x24u8 => .Fload(2u16),
+            0x25u8 => .Fload(3u16),
+            0x26u8 => .Dload(0u16),
+            0x27u8 => .Dload(1u16),
+            0x28u8 => .Dload(2u16),
+            0x29u8 => .Dload(3u16),
+            0x2Au8 => .Aload(0u16),
+            0x2Bu8 => .Aload(1u16),
+            0x2Cu8 => .Aload(2u16),
+            0x2Du8 => .Aload(3u16),
+            0x2Eu8 => .Iaload,
+            0x2Fu8 => .Laload,
+            0x30u8 => .Faload,
+            0x31u8 => .Daload,
+            0x32u8 => .Aaload,
+            0x33u8 => .Baload,
+            0x34u8 => .Caload,
+            0x35u8 => .Saload,
+            0x36u8 => .Istore(r.read_u8(code)?.to_u16()),
+            0x37u8 => .Lstore(r.read_u8(code)?.to_u16()),
+            0x38u8 => .Fstore(r.read_u8(code)?.to_u16()),
+            0x39u8 => .Dstore(r.read_u8(code)?.to_u16()),
+            0x3Au8 => .Astore(r.read_u8(code)?.to_u16()),
+            0x3Bu8 => .Istore(0u16),
+            0x3Cu8 => .Istore(1u16),
+            0x3Du8 => .Istore(2u16),
+            0x3Eu8 => .Istore(3u16),
+            0x3Fu8 => .Lstore(0u16),
+            0x40u8 => .Lstore(1u16),
+            0x41u8 => .Lstore(2u16),
+            0x42u8 => .Lstore(3u16),
+            0x43u8 => .Fstore(0u16),
+            0x44u8 => .Fstore(1u16),
+            0x45u8 => .Fstore(2u16),
+            0x46u8 => .Fstore(3u16),
+            0x47u8 => .Dstore(0u16),
+            0x48u8 => .Dstore(1u16),
+            0x49u8 => .Dstore(2u16),
+            0x4Au8 => .Dstore(3u16),
+            0x4Bu8 => .Astore(0u16),
+            0x4Cu8 => .Astore(1u16),
+            0x4Du8 => .Astore(2u16),
+            0x4Eu8 => .Astore(3u16),
+            0x4Fu8 => .Iastore,
+            0x50u8 => .Lastore,
+            0x51u8 => .Fastore,
+            0x52u8 => .Dastore,
+            0x53u8 => .Aastore,
+            0x54u8 => .Bastore,
+            0x55u8 => .Castore,
+            0x56u8 => .Sastore,
+            0x57u8 => .Pop,
+            0x58u8 => .Pop2,
+            0x59u8 => .Dup,
+            0x5Au8 => .DupX1,
+            0x5Bu8 => .DupX2,
+            0x5Cu8 => .Dup2,
+            0x5Du8 => .Dup2X1,
+            0x5Eu8 => .Dup2X2,
+            0x5Fu8 => .Swap,
+            0x60u8 => .Iadd,
+            0x61u8 => .Ladd,
+            0x62u8 => .Fadd,
+            0x63u8 => .Dadd,
+            0x64u8 => .Isub,
+            0x65u8 => .Lsub,
+            0x66u8 => .Fsub,
+            0x67u8 => .Dsub,
+            0x68u8 => .Imul,
+            0x69u8 => .Lmul,
+            0x6Au8 => .Fmul,
+            0x6Bu8 => .Dmul,
+            0x6Cu8 => .Idiv,
+            0x6Du8 => .Ldiv,
+            0x6Eu8 => .Fdiv,
+            0x6Fu8 => .Ddiv,
+            0x70u8 => .Irem,
+            0x71u8 => .Lrem,
+            0x72u8 => .Frem,
+            0x73u8 => .Drem,
+            0x74u8 => .Ineg,
+            0x75u8 => .Lneg,
+            0x76u8 => .Fneg,
+            0x77u8 => .Dneg,
+            0x78u8 => .Ishl,
+            0x79u8 => .Lshl,
+            0x7Au8 => .Ishr,
+            0x7Bu8 => .Lshr,
+            0x7Cu8 => .Iushr,
+            0x7Du8 => .Lushr,
+            0x7Eu8 => .Iand,
+            0x7Fu8 => .Land,
+            0x80u8 => .Ior,
+            0x81u8 => .Lor,
+            0x82u8 => .Ixor,
+            0x83u8 => .Lxor,
+            0x84u8 => {
+                let idx: u16 = r.read_u8(code)?.to_u16()
+                let delta: i16 = r.read_i8(code)?.to_i16()
+                .Iinc { index: idx, delta }
+            },
+            0x85u8 => .I2l,
+            0x86u8 => .I2f,
+            0x87u8 => .I2d,
+            0x88u8 => .L2i,
+            0x89u8 => .L2f,
+            0x8Au8 => .L2d,
+            0x8Bu8 => .F2i,
+            0x8Cu8 => .F2l,
+            0x8Du8 => .F2d,
+            0x8Eu8 => .D2i,
+            0x8Fu8 => .D2l,
+            0x90u8 => .D2f,
+            0x91u8 => .I2b,
+            0x92u8 => .I2c,
+            0x93u8 => .I2s,
+            0x94u8 => .Lcmp,
+            0x95u8 => .Fcmpl,
+            0x96u8 => .Fcmpg,
+            0x97u8 => .Dcmpl,
+            0x98u8 => .Dcmpg,
+            0x99u8 => { has_jumps = true; .Ifeq(r.read_i16(code)?.to_i32()) },
+            0x9Au8 => { has_jumps = true; .Ifne(r.read_i16(code)?.to_i32()) },
+            0x9Bu8 => { has_jumps = true; .Iflt(r.read_i16(code)?.to_i32()) },
+            0x9Cu8 => { has_jumps = true; .Ifge(r.read_i16(code)?.to_i32()) },
+            0x9Du8 => { has_jumps = true; .Ifgt(r.read_i16(code)?.to_i32()) },
+            0x9Eu8 => { has_jumps = true; .Ifle(r.read_i16(code)?.to_i32()) },
+            0x9Fu8 => { has_jumps = true; .IfIcmpeq(r.read_i16(code)?.to_i32()) },
+            0xA0u8 => { has_jumps = true; .IfIcmpne(r.read_i16(code)?.to_i32()) },
+            0xA1u8 => { has_jumps = true; .IfIcmplt(r.read_i16(code)?.to_i32()) },
+            0xA2u8 => { has_jumps = true; .IfIcmpge(r.read_i16(code)?.to_i32()) },
+            0xA3u8 => { has_jumps = true; .IfIcmpgt(r.read_i16(code)?.to_i32()) },
+            0xA4u8 => { has_jumps = true; .IfIcmple(r.read_i16(code)?.to_i32()) },
+            0xA5u8 => { has_jumps = true; .IfAcmpeq(r.read_i16(code)?.to_i32()) },
+            0xA6u8 => { has_jumps = true; .IfAcmpne(r.read_i16(code)?.to_i32()) },
+            0xA7u8 => { has_jumps = true; .Goto(r.read_i16(code)?.to_i32()) },
+            0xA8u8 => { has_jumps = true; .Jsr(r.read_i16(code)?.to_i32()) },
+            0xA9u8 => .Ret(r.read_u8(code)?.to_u16()),
+            0xAAu8 => {
+                // tableswitch: 0..3 pad bytes to align next byte to a 4-byte boundary.
+                has_jumps = true
+                let aligned: u64 = (r.pos + 3u64) & (0xFFFF_FFFF_FFFF_FFFCu64)
+                if aligned > n {
+                    fail .Truncated { at: r.pos, needed: aligned - r.pos, available: n - r.pos }
+                }
+                r.pos = aligned
+                let default_offset: i32 = r.read_i32(code)?
+                let low: i32 = r.read_i32(code)?
+                let high: i32 = r.read_i32(code)?
+                if low > high {
+                    fail .InvalidSwitchTable { offset: op_off }
+                }
+                let span_i64: i64 = high.to_i64() - low.to_i64() + 1i64
+                let span_u64: u64 = span_i64.to_u64()
+                if span_u64 > (r.remaining() >> 2u64) {
+                    fail .Truncated { at: r.pos, needed: span_u64 * 4u64, available: r.remaining() }
+                }
+                let start_index: u32 = switch_jumps.len().to_u32()
+                let k: u64 = 0u64
+                while k < span_u64 {
+                    switch_jumps.push(r.read_i32(code)?)
+                    k = k + 1u64
+                }
+                .Tableswitch(TableSwitchRef {
+                    default_offset,
+                    low,
+                    high,
+                    start_index,
+                    count: span_u64.to_u32(),
+                })
+            },
+            0xABu8 => {
+                // lookupswitch: 0..3 pad bytes to 4-byte alignment.
+                has_jumps = true
+                let aligned: u64 = (r.pos + 3u64) & (0xFFFF_FFFF_FFFF_FFFCu64)
+                if aligned > n {
+                    fail .Truncated { at: r.pos, needed: aligned - r.pos, available: n - r.pos }
+                }
+                r.pos = aligned
+                let default_offset: i32 = r.read_i32(code)?
+                let npairs: i32 = r.read_i32(code)?
+                if npairs < 0i32 {
+                    fail .InvalidSwitchTable { offset: op_off }
+                }
+                let count_u64: u64 = npairs.to_u64()
+                if count_u64 > (r.remaining() >> 3u64) {
+                    fail .Truncated { at: r.pos, needed: count_u64 * 8u64, available: r.remaining() }
+                }
+                let start_index: u32 = lookup_pairs.len().to_u32()
+                let k: u64 = 0u64
+                while k < count_u64 {
+                    let key: i32 = r.read_i32(code)?
+                    let offset: i32 = r.read_i32(code)?
+                    lookup_pairs.push(LookupPair { key, offset })
+                    k = k + 1u64
+                }
+                .Lookupswitch(LookupSwitchRef {
+                    default_offset,
+                    start_index,
+                    count: count_u64.to_u32(),
+                })
+            },
+            0xACu8 => .Ireturn,
+            0xADu8 => .Lreturn,
+            0xAEu8 => .Freturn,
+            0xAFu8 => .Dreturn,
+            0xB0u8 => .Areturn,
+            0xB1u8 => .Return,
+            0xB2u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_fieldref(cp, idx)?
+                .Getstatic(idx)
+            },
+            0xB3u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_fieldref(cp, idx)?
+                .Putstatic(idx)
+            },
+            0xB4u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_fieldref(cp, idx)?
+                .Getfield(idx)
+            },
+            0xB5u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_fieldref(cp, idx)?
+                .Putfield(idx)
+            },
+            0xB6u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_methodref(cp, idx)?
+                .Invokevirtual(idx)
+            },
+            0xB7u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_any_methodref(cp, idx)?
+                .Invokespecial(idx)
+            },
+            0xB8u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_any_methodref(cp, idx)?
+                .Invokestatic(idx)
+            },
+            0xB9u8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_iface_methodref(cp, idx)?
+                let count: u8 = r.read_u8(code)?
+                let zero: u8 = r.read_u8(code)?
+                if zero != 0u8 {
+                    fail .InvalidZeroByte { offset: r.pos - 1u64 }
+                }
+                .Invokeinterface { index: idx, count }
+            },
+            0xBAu8 => {
+                let idx: u16 = r.read_u16(code)?
+                expect_invokedynamic(cp, idx)?
+                let zeros: u16 = r.read_u16(code)?
+                if zeros != 0u16 {
+                    fail .InvalidZeroByte { offset: r.pos - 2u64 }
+                }
+                .Invokedynamic(idx)
+            },
+            0xBBu8 => {
+                let idx: u16 = r.read_u16(code)?
+                cp.expect_class(idx)?
+                .New(idx)
+            },
+            0xBCu8 => {
+                let atype: u8 = r.read_u8(code)?
+                .Newarray(PrimitiveArrayType.from_u8(atype, r.pos - 1u64)?)
+            },
+            0xBDu8 => {
+                let idx: u16 = r.read_u16(code)?
+                cp.expect_class(idx)?
+                .Anewarray(idx)
+            },
+            0xBEu8 => .Arraylength,
+            0xBFu8 => .Athrow,
+            0xC0u8 => {
+                let idx: u16 = r.read_u16(code)?
+                cp.expect_class(idx)?
+                .Checkcast(idx)
+            },
+            0xC1u8 => {
+                let idx: u16 = r.read_u16(code)?
+                cp.expect_class(idx)?
+                .Instanceof(idx)
+            },
+            0xC2u8 => .Monitorenter,
+            0xC3u8 => .Monitorexit,
+            0xC4u8 => {
+                // wide prefix: format 1 (load/store/ret) or format 2 (iinc)
+                let sub: u8 = r.read_u8(code)?
+                match sub {
+                    0x15u8 => .Iload(r.read_u16(code)?),
+                    0x16u8 => .Lload(r.read_u16(code)?),
+                    0x17u8 => .Fload(r.read_u16(code)?),
+                    0x18u8 => .Dload(r.read_u16(code)?),
+                    0x19u8 => .Aload(r.read_u16(code)?),
+                    0x36u8 => .Istore(r.read_u16(code)?),
+                    0x37u8 => .Lstore(r.read_u16(code)?),
+                    0x38u8 => .Fstore(r.read_u16(code)?),
+                    0x39u8 => .Dstore(r.read_u16(code)?),
+                    0x3Au8 => .Astore(r.read_u16(code)?),
+                    0x84u8 => {
+                        let idx: u16 = r.read_u16(code)?
+                        let delta: i16 = r.read_i16(code)?
+                        .Iinc { index: idx, delta }
+                    },
+                    0xA9u8 => .Ret(r.read_u16(code)?),
+                    _ => fail .InvalidWideOpcode { opcode: sub, offset: r.pos - 1u64 },
+                }
+            },
+            0xC5u8 => {
+                let idx: u16 = r.read_u16(code)?
+                cp.expect_class(idx)?
+                let dims: u8 = r.read_u8(code)?
+                .Multianewarray { index: idx, dimensions: dims }
+            },
+            0xC6u8 => { has_jumps = true; .Ifnull(r.read_i16(code)?.to_i32()) },
+            0xC7u8 => { has_jumps = true; .Ifnonnull(r.read_i16(code)?.to_i32()) },
+            0xC8u8 => { has_jumps = true; .Goto(r.read_i32(code)?) },
+            0xC9u8 => { has_jumps = true; .Jsr(r.read_i32(code)?) },
+            0xCAu8 => .Breakpoint,
+            0xFEu8 => .Impdep1,
+            0xFFu8 => .Impdep2,
+            _ => fail .InvalidOpcode { opcode: raw_op, offset: op_off },
+        }
+        instructions.push(Instruction { offset: op_off.to_u32(), raw_opcode: raw_op, opcode: op })
+    }
+
+    let bc: ByteCode = ByteCode { instructions, switch_jumps, lookup_pairs }
+    if has_jumps {
+        for ins in bc.instructions {
+            match ins.opcode {
+                .Ifeq(d) | .Ifne(d) | .Iflt(d) | .Ifge(d) | .Ifgt(d) | .Ifle(d)
+                | .IfIcmpeq(d) | .IfIcmpne(d) | .IfIcmplt(d) | .IfIcmpge(d)
+                | .IfIcmpgt(d) | .IfIcmple(d) | .IfAcmpeq(d) | .IfAcmpne(d)
+                | .Goto(d) | .Jsr(d) | .Ifnull(d) | .Ifnonnull(d) => {
+                    validate_jump_target(bc, ins.offset, d)?
+                },
+                .Tableswitch(sw) => {
+                    validate_jump_target(bc, ins.offset, sw.default_offset)?
+                    let jumps: [i32] = bc.table_jumps(sw)
+                    for d in jumps {
+                        validate_jump_target(bc, ins.offset, d)?
+                    }
+                },
+                .Lookupswitch(sw) => {
+                    validate_jump_target(bc, ins.offset, sw.default_offset)?
+                    let pairs: [LookupPair] = bc.lookup_entries(sw)
+                    for pair in pairs {
+                        validate_jump_target(bc, ins.offset, pair.offset)?
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    bc
+}

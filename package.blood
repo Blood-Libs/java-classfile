@@ -1,0 +1,10 @@
+/// Pure Blood JVM `.class` bytecode parser, disassembler, descriptor/generic signature parser,
+/// and round-trip class writer targeting JVMS Java SE 21 (classfile versions 45..=69).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, compatible with
+/// native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "java_classfile"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

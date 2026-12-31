@@ -1,0 +1,271 @@
+/// JVM Modified UTF-8 (JVMS §4.4.7 / Java CESU-8) classification, decoding, and encoding.
+///
+/// Fast path: pure non-NUL ASCII and standard BMP UTF-8 sequences without `0xC0 0x80` or
+/// UTF-16 surrogate pairs are validated zero-copy without allocating intermediate buffers.
+/// Only inputs containing `0xC0 0x80` (encoded NUL) or 6-byte CESU-8 supplementary surrogate
+/// pairs (`0xED 0xA0..0xAF 0x80..0xBF` + `0xED 0xB0..0xBF 0x80..0xBF`) allocate a conversion buffer.
+namespace java_classfile
+
+/// Classification of a raw `CONSTANT_Utf8` byte sequence under JVMS §4.4.7 Modified UTF-8.
+@derive(Copy, Eq, Show)
+pub enum Mutf8Kind {
+    /// Bytes are already valid standard UTF-8 with no `0xC0 0x80` NUL or CESU-8 surrogate pairs.
+    DirectUtf8,
+    /// Valid Modified UTF-8 that requires transcoding (`0xC0 0x80` -> `\0` or 6-byte surrogates -> 4-byte UTF-8).
+    NeedsDecode,
+    /// Invalid Modified UTF-8 (e.g., raw `0x00`, unpaired surrogate, 4-byte UTF-8, or bad continuation).
+    Invalid { at: u64 },
+}
+
+/// Classify `bytes` under JVMS §4.4.7 Modified UTF-8 rules with zero heap allocations.
+pub fn classify_mutf8(bytes: [u8]) -> Mutf8Kind {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+
+    // Tight ASCII fast path: scan until first NUL (0x00) or non-ASCII (>= 0x80).
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0u8 {
+            return .Invalid { at: i }
+        }
+        if b >= 0x80u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    if i == n {
+        return .DirectUtf8
+    }
+
+    let needs_decode: bool = false
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 == 0u8 {
+            return .Invalid { at: i }
+        }
+        if b0 < 0x80u8 {
+            i = i + 1u64
+        } else if b0 == 0xC0u8 {
+            // Only `0xC0 0x80` (encoded U+0000) is legal for lead byte 0xC0.
+            if i + 1u64 >= n || bytes[i + 1u64] != 0x80u8 {
+                return .Invalid { at: i }
+            }
+            needs_decode = true
+            i = i + 2u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                return .Invalid { at: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                return .Invalid { at: i + 1u64 }
+            }
+            i = i + 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                return .Invalid { at: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                return .Invalid { at: i }
+            }
+            // Reject overlong 3-byte sequences (U+0000..U+07FF).
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                return .Invalid { at: i }
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                // High surrogate: `0xED 0xA0..=0xAF 0x80..=0xBF` must be paired with low surrogate.
+                if b1 > 0xAFu8 {
+                    // Unpaired low surrogate (0xED 0xB0..=0xBF).
+                    return .Invalid { at: i }
+                }
+                if i + 5u64 >= n {
+                    return .Invalid { at: i }
+                }
+                let b3: u8 = bytes[i + 3u64]
+                let b4: u8 = bytes[i + 4u64]
+                let b5: u8 = bytes[i + 5u64]
+                if b3 != 0xEDu8 || b4 < 0xB0u8 || b4 > 0xBFu8 || (b5 & 0xC0u8) != 0x80u8 {
+                    return .Invalid { at: i }
+                }
+                needs_decode = true
+                i = i + 6u64
+            } else {
+                i = i + 3u64
+            }
+        } else {
+            // Continuation byte, 0xC1, or 4-byte lead (>= 0xF0) — invalid in Modified UTF-8.
+            return .Invalid { at: i }
+        }
+    }
+
+    if needs_decode { .NeedsDecode } else { .DirectUtf8 }
+}
+
+/// Returns `true` if `bytes` is valid JVM Modified UTF-8 (including `0xC0 0x80` and paired surrogates).
+pub fn is_valid_mutf8(bytes: [u8]) -> bool {
+    !(classify_mutf8(bytes) is .Invalid { .. })
+}
+
+/// Decode a JVM Modified UTF-8 byte slice into a standard UTF-8 Blood `str`.
+///
+/// Fast path: when `bytes` contains neither `0xC0 0x80` nor CESU-8 surrogate pairs,
+/// converts directly without allocating an intermediate `Bytes` buffer.
+pub fn decode_mutf8(bytes: [u8]) -> str fails { ParseError } {
+    match classify_mutf8(bytes) {
+        .DirectUtf8 => {
+            try { std.bytes.to_str(bytes)? } catch {
+                std.Malformed { at } => fail .InvalidModifiedUtf8 { at },
+            }
+        },
+        .Invalid { at } => fail .InvalidModifiedUtf8 { at },
+        .NeedsDecode => decode_mutf8_transcode(bytes)?,
+    }
+}
+
+/// Transcode a pre-validated `NeedsDecode` Modified UTF-8 slice into standard UTF-8 `str`.
+pub fn decode_mutf8_transcode(bytes: [u8]) -> str fails { ParseError } {
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 < 0x80u8 {
+            if b0 == 0u8 {
+                fail .InvalidModifiedUtf8 { at: i }
+            }
+            out.push_byte(b0)
+            i = i + 1u64
+        } else if b0 == 0xC0u8 {
+            if i + 1u64 >= n || bytes[i + 1u64] != 0x80u8 {
+                fail .InvalidModifiedUtf8 { at: i }
+            }
+            out.push_byte(0u8)
+            i = i + 2u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                fail .InvalidModifiedUtf8 { at: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidModifiedUtf8 { at: i + 1u64 }
+            }
+            out.push_byte(b0)
+            out.push_byte(b1)
+            i = i + 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                fail .InvalidModifiedUtf8 { at: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                fail .InvalidModifiedUtf8 { at: i }
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                fail .InvalidModifiedUtf8 { at: i }
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                if b1 > 0xAFu8 || i + 5u64 >= n {
+                    fail .InvalidModifiedUtf8 { at: i }
+                }
+                let b3: u8 = bytes[i + 3u64]
+                let b4: u8 = bytes[i + 4u64]
+                let b5: u8 = bytes[i + 5u64]
+                if b3 != 0xEDu8 || b4 < 0xB0u8 || b4 > 0xBFu8 || (b5 & 0xC0u8) != 0x80u8 {
+                    fail .InvalidModifiedUtf8 { at: i }
+                }
+                // Decode high surrogate (10 bits) and low surrogate (10 bits) -> U+10000..U+10FFFF.
+                let hi: u32 = ((b1 & 0x0Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+                let lo: u32 = ((b4 & 0x0Fu8).to_u32() << 6u32) | (b5 & 0x3Fu8).to_u32()
+                let cp: u32 = 0x10000u32 + (hi << 10u32) + lo
+                out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                i = i + 6u64
+            } else {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                i = i + 3u64
+            }
+        } else {
+            fail .InvalidModifiedUtf8 { at: i }
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { at } => fail .InvalidModifiedUtf8 { at },
+    }
+}
+
+/// Append a standard UTF-8 Blood `str` encoded as JVM Modified UTF-8 into `out`.
+pub fn push_mutf8(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+
+    // Fast path: check if entire string has no NUL (0x00) and no 4-byte UTF-8 (>= 0xF0).
+    let direct: bool = true
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 0u8 || b >= 0xF0u8 {
+            direct = false
+            break
+        }
+        i = i + 1u64
+    }
+    if direct {
+        out.push_bytes(raw)
+        return
+    }
+
+    i = 0u64
+    while i < n {
+        let b0: u8 = raw[i]
+        if b0 == 0u8 {
+            out.push_byte(0xC0u8)
+            out.push_byte(0x80u8)
+            i = i + 1u64
+        } else if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i = i + 1u64
+        } else if b0 < 0xE0u8 {
+            out.push_byte(b0)
+            out.push_byte(raw[i + 1u64])
+            i = i + 2u64
+        } else if b0 < 0xF0u8 {
+            out.push_byte(b0)
+            out.push_byte(raw[i + 1u64])
+            out.push_byte(raw[i + 2u64])
+            i = i + 3u64
+        } else {
+            // 4-byte UTF-8 supplementary code point -> 6-byte CESU-8 surrogate pair.
+            let b1: u8 = raw[i + 1u64]
+            let b2: u8 = raw[i + 2u64]
+            let b3: u8 = raw[i + 3u64]
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            let adj: u32 = cp - 0x10000u32
+            let hi: u32 = adj >> 10u32
+            let lo: u32 = adj & 0x3FFu32
+            out.push_byte(0xEDu8)
+            out.push_byte((0xA0u32 | (hi >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (hi & 0x3Fu32)).to_u8())
+            out.push_byte(0xEDu8)
+            out.push_byte((0xB0u32 | (lo >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (lo & 0x3Fu32)).to_u8())
+            i = i + 4u64
+        }
+    }
+}
+
+/// Encode a standard UTF-8 Blood `str` into a JVM Modified UTF-8 byte vector.
+pub fn encode_mutf8(s: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    push_mutf8(mut out, s)
+    std.bytes.Bytes.into_vec(move out)
+}

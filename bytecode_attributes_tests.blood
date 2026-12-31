@@ -1,0 +1,516 @@
+/// Comprehensive tests for JVM bytecode disassembly (`bytecode.blood`) — covering all opcode
+/// families, `wide` format 1 & 2, 4-byte-aligned `tableswitch` & `lookupswitch`, jump validation —
+/// and all JVMS §4.7 Attributes (`attributes.blood`).
+namespace java_classfile
+
+priv fn make_test_cp() -> (ClassWriter, u16, u16, u16, u16, u16, u16) fails { ParseError } {
+    let w: ClassWriter = ClassWriter.new(61u16, 0u16)
+    w.set_header(ACC_PUBLIC | ACC_SUPER, "demo/BytecodeTest", "java/lang/Object")?
+    let str_cp: u16 = w.add_string("hello")?
+    let long_cp: u16 = w.add_long(99i64)?
+    let fref_cp: u16 = w.add_fieldref("demo/BytecodeTest", "x", "I")?
+    let mref_cp: u16 = w.add_methodref("java/lang/Object", "<init>", "()V")?
+    let imref_cp: u16 = w.add_interface_methodref("java/lang/Runnable", "run", "()V")?
+    let cls_cp: u16 = w.add_class("java/lang/String")?
+    (w, str_cp, long_cp, fref_cp, mref_cp, imref_cp, cls_cp)
+}
+
+test "bytecode: wide format 1/2, tableswitch padding, lookupswitch, branches, invokes, arrays" {
+    let (w, str_cp, long_cp, fref_cp, mref_cp, imref_cp, cls_cp) = make_test_cp()?
+    let mh: u16 = w.add_method_handle(.InvokeStatic, mref_cp)?
+    let indy_cp: u16 = w.add_invoke_dynamic(0u16, "make", "()V")?
+    let bsm_name: u16 = w.add_utf8("BootstrapMethods")?
+    let bsm_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bsm_b.push_u16_be(1u16)
+    bsm_b.push_u16_be(mh)
+    bsm_b.push_u16_be(0u16)
+    w.attributes.push(RawAttribute { name_index: bsm_name, payload: std.bytes.Bytes.into_vec(move bsm_b) })
+
+    // Build bytecode exercising:
+    // 0: nop
+    // 1: bipush -5
+    // 3: sipush 1024
+    // 6: ldc str_cp
+    // 8: ldc_w str_cp
+    // 11: ldc2_w long_cp
+    // 14: iload_0
+    // 15: wide iload 300        (c4 15 01 2c) -> next=19
+    // 19: wide iinc 300, -1000  (c4 84 01 2c fc 18) -> next=25
+    // 25: tableswitch (pad 2 bytes to 28): default=+24 (->49), low=1, high=2, jumps=[+24 (->49), +24 (->49)] -> next=48
+    // 48: nop
+    // 49: lookupswitch (pad 2 bytes to 52): default=+24 (->73), npairs=2, [(10,+24), (20,+24)] -> next=76... wait:
+    // Let's compute exact offsets cleanly using Bytes.len()!
+    let code: std.bytes.Bytes = std.bytes.Bytes.new()
+    code.push_byte(0x00u8) // nop
+    code.push_byte(0x10u8); code.push_byte(0xFBu8) // bipush -5
+    code.push_byte(0x11u8); code.push_u16_be(1024u16) // sipush 1024
+    code.push_byte(0x12u8); code.push_byte(str_cp.to_u8()) // ldc
+    code.push_byte(0x13u8); code.push_u16_be(str_cp) // ldc_w
+    code.push_byte(0x14u8); code.push_u16_be(long_cp) // ldc2_w
+    code.push_byte(0x1Au8) // iload_0
+    // wide iload 300
+    code.push_byte(0xC4u8); code.push_byte(0x15u8); code.push_u16_be(300u16)
+    // wide iinc 300, -1000
+    code.push_byte(0xC4u8); code.push_byte(0x84u8); code.push_u16_be(300u16); code.push_u16_be((-1000i16).to_u16())
+    // getstatic, invokevirtual, invokestatic, invokeinterface, invokedynamic
+    code.push_byte(0xB2u8); code.push_u16_be(fref_cp)
+    code.push_byte(0xB6u8); code.push_u16_be(mref_cp)
+    code.push_byte(0xB8u8); code.push_u16_be(imref_cp)
+    code.push_byte(0xB9u8); code.push_u16_be(imref_cp); code.push_byte(1u8); code.push_byte(0u8)
+    code.push_byte(0xBAu8); code.push_u16_be(indy_cp); code.push_u16_be(0u16)
+    // new, newarray int(10), anewarray, multianewarray, checkcast, instanceof
+    code.push_byte(0xBBu8); code.push_u16_be(cls_cp)
+    code.push_byte(0xBCu8); code.push_byte(10u8)
+    code.push_byte(0xBDu8); code.push_u16_be(cls_cp)
+    code.push_byte(0xC5u8); code.push_u16_be(cls_cp); code.push_byte(2u8)
+    code.push_byte(0xC0u8); code.push_u16_be(cls_cp)
+    code.push_byte(0xC1u8); code.push_u16_be(cls_cp)
+
+    // tableswitch at current offset
+    let ts_off: u64 = code.len()
+    code.push_byte(0xAAu8)
+    while (code.len() & 3u64) != 0u64 { code.push_byte(0u8) }
+    // header (12B) + 2 jumps (8B) = 20B -> target right after tableswitch
+    let ts_after_delta: i32 = (code.len() + 20u64 - ts_off).to_i32()
+    code.push_u32_be(ts_after_delta.to_u32()) // default
+    code.push_u32_be(1u32) // low = 1
+    code.push_u32_be(2u32) // high = 2
+    code.push_u32_be(ts_after_delta.to_u32()) // case 1
+    code.push_u32_be(ts_after_delta.to_u32()) // case 2
+
+    // lookupswitch at current offset
+    let ls_off: u64 = code.len()
+    code.push_byte(0xABu8)
+    while (code.len() & 3u64) != 0u64 { code.push_byte(0u8) }
+    // header (8B) + 2 pairs (16B) = 24B -> target right after lookupswitch
+    let ls_after_delta: i32 = (code.len() + 24u64 - ls_off).to_i32()
+    code.push_u32_be(ls_after_delta.to_u32()) // default
+    code.push_u32_be(2u32) // npairs = 2
+    code.push_u32_be(100u32); code.push_u32_be(ls_after_delta.to_u32())
+    code.push_u32_be(200u32); code.push_u32_be(ls_after_delta.to_u32())
+
+    // goto_w jumping +5 to return
+    code.push_byte(0xC8u8); code.push_u32_be(5u32)
+    // return
+    code.push_byte(0xB1u8)
+
+    let code_attr: RawAttribute = w.make_code(4u16, 305u16, code.view_of(), [], [])?
+    let m_attrs: Vec<RawAttribute> = Vec.new()
+    m_attrs.push(move code_attr)
+    w.add_method(ACC_PUBLIC, "exec", "()V", move m_attrs)?
+
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    assert cf.methods.len() == 1u64
+    match cf.methods[0u64].attributes[0u64].data {
+        .Code(c) => {
+            let .Some(bc) = c.bytecode else { assert false; return }
+            assert bc.instructions.len() == 24u64
+            assert bc.instructions[0u64].opcode == .Nop
+            assert bc.instructions[1u64].opcode == .Bipush(-5i8)
+            assert bc.instructions[2u64].opcode == .Sipush(1024i16)
+            assert bc.instructions[6u64].opcode == .Iload(0u16)
+            assert bc.instructions[6u64].raw_opcode == 0x1Au8
+            assert bc.instructions[7u64].opcode == .Iload(300u16)
+            assert bc.instructions[7u64].raw_opcode == 0xC4u8
+            assert bc.instructions[8u64].opcode == .Iinc { index: 300u16, delta: -1000i16 }
+            assert bc.instructions[12u64].opcode == .Invokeinterface { index: imref_cp, count: 1u8 }
+            assert bc.instructions[13u64].opcode == .Invokedynamic(indy_cp)
+            assert bc.instructions[15u64].opcode == .Newarray(.Int)
+            assert bc.instructions[17u64].opcode == .Multianewarray { index: cls_cp, dimensions: 2u8 }
+            assert bc.instructions[20u64].opcode is .Tableswitch(_)
+            assert bc.instructions[21u64].opcode is .Lookupswitch(_)
+            assert bc.switch_jumps.len() == 2u64
+            assert bc.lookup_pairs.len() == 2u64
+            assert bc.lookup_pairs[0u64].key == 100i32
+            assert bc.lookup_pairs[1u64].key == 200i32
+            assert bc.instructions[22u64].opcode == .Goto(5i32)
+            assert bc.instructions[22u64].raw_opcode == 0xC8u8
+            assert bc.instructions[23u64].opcode == .Return
+            assert bc.instructions[23u64].opcode.mnemonic() == "return"
+            assert bc.instructions[23u64].opcode.canonical_tag() == 0xB1u8
+        },
+        _ => assert false,
+    }
+}
+
+test "bytecode: rejects invalid jump targets, bad opcodes, bad wide, nonzero trailing bytes" {
+    let (w, _, _, _, _, imref_cp, _) = make_test_cp()?
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    let cp: ConstantPool = cf.constant_pool
+
+    // Jump landing mid-instruction: goto +1 (lands inside its own operand!)
+    let bad_jump: [u8; 4] = [0xA7u8, 0x00u8, 0x01u8, 0xB1u8]
+    let r_j: Result<ByteCode, ParseError> = try disassemble_bytecode(bad_jump, cp)
+    assert r_j is .Err(.InvalidJumpTarget { .. })
+
+    // Invalid opcode 0xCB
+    let bad_op: [u8; 1] = [0xCBu8]
+    let r_o: Result<ByteCode, ParseError> = try disassemble_bytecode(bad_op, cp)
+    assert r_o is .Err(.InvalidOpcode { opcode: 0xCBu8, offset: 0u64 })
+
+    // Invalid wide sub-opcode 0x00 (nop cannot be wide)
+    let bad_wide: [u8; 2] = [0xC4u8, 0x00u8]
+    let r_w: Result<ByteCode, ParseError> = try disassemble_bytecode(bad_wide, cp)
+    assert r_w is .Err(.InvalidWideOpcode { opcode: 0x00u8, offset: 1u64 })
+
+    // invokeinterface with non-zero 4th byte
+    let bad_if: [u8; 5] = [
+        0xB9u8,
+        (imref_cp >> 8u16).to_u8(),
+        (imref_cp & 0xFFu16).to_u8(),
+        1u8,
+        7u8, // must be 0!
+    ]
+    let r_z: Result<ByteCode, ParseError> = try disassemble_bytecode(bad_if, cp)
+    assert r_z is .Err(.InvalidZeroByte { .. })
+}
+
+test "bytecode: all 4 tableswitch padding alignments, all 12 wide opcodes, all 8 newarray types, and full scalar opcode sweep" {
+    let (w, _, _, _, _, _, _) = make_test_cp()?
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    let cp: ConstantPool = cf.constant_pool
+
+    // Test tableswitch at offsets 0, 1, 2, 3 (exercising padding of 3, 2, 1, 0 bytes)
+    let lead: u64 = 0u64
+    while lead < 4u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let p: u64 = 0u64
+        while p < lead { b.push_byte(0x00u8); p = p + 1u64 } // nop prefix
+        let sw_off: u64 = b.len()
+        b.push_byte(0xAAu8) // tableswitch
+        while (b.len() & 3u64) != 0u64 { b.push_byte(0u8) }
+        let after_delta: i32 = (b.len() + 16u64 - sw_off).to_i32()
+        b.push_u32_be(after_delta.to_u32()) // default -> return
+        b.push_u32_be(0u32) // low = 0
+        b.push_u32_be(0u32) // high = 0
+        b.push_u32_be(after_delta.to_u32()) // case 0 -> return
+        b.push_byte(0xB1u8) // return
+        let bc: ByteCode = disassemble_bytecode(b.view_of(), cp)?
+        assert bc.instructions.len() == lead + 2u64
+        assert bc.instructions[lead].offset == lead.to_u32()
+        assert bc.instructions[lead].opcode is .Tableswitch(_)
+        lead = lead + 1u64
+    }
+
+    // All 12 wide sub-opcodes + all 8 newarray types + scalar arithmetic/conversion/stack/compare/return ops
+    let sweep: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wide_subs: [u8; 11] = [0x15u8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3Au8, 0xA9u8]
+    for sub in wide_subs {
+        sweep.push_byte(0xC4u8)
+        sweep.push_byte(sub)
+        sweep.push_u16_be(512u16)
+    }
+    sweep.push_byte(0xC4u8); sweep.push_byte(0x84u8); sweep.push_u16_be(512u16); sweep.push_u16_be(42u16)
+    let at: u8 = 4u8
+    while at <= 11u8 {
+        sweep.push_byte(0xBCu8)
+        sweep.push_byte(at)
+        at = at + 1u8
+    }
+    // Single-byte opcodes 0x00..0x0F, 0x2E..0x35, 0x4F..0x83, 0x85..0x98, 0xAC..0xB1, 0xBE..0xBF, 0xC2..0xC3, 0xCA, 0xFE, 0xFF
+    let op_b: u8 = 0x00u8
+    while op_b <= 0x0Fu8 { sweep.push_byte(op_b); op_b = op_b + 1u8 }
+    op_b = 0x2Eu8
+    while op_b <= 0x35u8 { sweep.push_byte(op_b); op_b = op_b + 1u8 }
+    op_b = 0x4Fu8
+    while op_b <= 0x83u8 { sweep.push_byte(op_b); op_b = op_b + 1u8 }
+    op_b = 0x85u8
+    while op_b <= 0x98u8 { sweep.push_byte(op_b); op_b = op_b + 1u8 }
+    op_b = 0xACu8
+    while op_b <= 0xB1u8 { sweep.push_byte(op_b); op_b = op_b + 1u8 }
+    sweep.push_byte(0xBEu8); sweep.push_byte(0xBFu8)
+    sweep.push_byte(0xC2u8); sweep.push_byte(0xC3u8)
+    sweep.push_byte(0xCAu8); sweep.push_byte(0xFEu8); sweep.push_byte(0xFFu8)
+
+    let bc_sweep: ByteCode = disassemble_bytecode(sweep.view_of(), cp)?
+    assert bc_sweep.instructions.len() == 130u64
+    assert bc_sweep.instructions[10u64].opcode == .Ret(512u16)
+    assert bc_sweep.instructions[11u64].opcode == .Iinc { index: 512u16, delta: 42i16 }
+    assert bc_sweep.instructions[12u64].opcode == .Newarray(.Boolean)
+    assert bc_sweep.instructions[19u64].opcode == .Newarray(.Long)
+    assert bc_sweep.instructions[129u64].opcode == .Impdep2
+}
+
+test "attributes: StackMapTable (all 7 frames), Annotations, Record, NestHost/Members, PermittedSubclasses, InnerClasses, EnclosingMethod" {
+    let w: ClassWriter = ClassWriter.new(65u16, 0u16)
+    w.set_header(ACC_PUBLIC | ACC_FINAL | ACC_SUPER, "demo/FullAttrs", "java/lang/Record")?
+    let obj_cls: u16 = w.add_class("java/lang/Object")?
+    let str_cls: u16 = w.add_class("java/lang/String")?
+    let inner_cls: u16 = w.add_class("demo/FullAttrs$$Inner")?
+    let sub_cls: u16 = w.add_class("demo/FullAttrsSub")?
+    let inner_name: u16 = w.add_utf8("Inner")?
+    let ann_type: u16 = w.add_utf8("Ldemo/MyAnn;")?
+    let val_key: u16 = w.add_utf8("value")?
+    let val_str: u16 = w.add_utf8("v1")?
+    let arr_key: u16 = w.add_utf8("nums")?
+    let int_val: u16 = w.add_integer(77i32)?
+    let enc_nt: u16 = w.add_name_and_type("outer", "()V")?
+    let comp_name: u16 = w.add_utf8("id")?
+    let comp_desc: u16 = w.add_utf8("I")?
+    let lv_name: u16 = w.add_utf8("this")?
+    let lv_desc: u16 = w.add_utf8("Ldemo/FullAttrs;")?
+
+    // Field with ConstantValue + Signature + RuntimeVisibleAnnotations + Synthetic + Deprecated
+    let f_attrs: Vec<RawAttribute> = Vec.new()
+    f_attrs.push(w.make_constant_value(int_val)?)
+    f_attrs.push(w.make_signature("Ljava/lang/Integer;")?)
+    let ann_attr_name: u16 = w.add_utf8("RuntimeVisibleAnnotations")?
+    let ann_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ann_b.push_u16_be(1u16) // 1 annotation
+    ann_b.push_u16_be(ann_type)
+    ann_b.push_u16_be(2u16) // 2 elements
+    ann_b.push_u16_be(val_key); ann_b.push_byte(0x73u8); ann_b.push_u16_be(val_str) // 's'
+    ann_b.push_u16_be(arr_key); ann_b.push_byte(0x5Bu8); ann_b.push_u16_be(1u16) // '[' len 1
+    ann_b.push_byte(0x49u8); ann_b.push_u16_be(int_val) // 'I'
+    f_attrs.push(RawAttribute { name_index: ann_attr_name, payload: std.bytes.Bytes.into_vec(move ann_b) })
+    let syn_name: u16 = w.add_utf8("Synthetic")?
+    f_attrs.push(RawAttribute { name_index: syn_name, payload: [] })
+    let dep_name: u16 = w.add_utf8("Deprecated")?
+    f_attrs.push(RawAttribute { name_index: dep_name, payload: [] })
+    w.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "CONST_ID", "I", move f_attrs)?
+
+    // Method with Code + StackMapTable (ALL 7 frame kinds) + LineNumberTable + LocalVariableTable + Exceptions + MethodParameters
+    let smt_name: u16 = w.add_utf8("StackMapTable")?
+    let smt: std.bytes.Bytes = std.bytes.Bytes.new()
+    smt.push_u16_be(7u16)
+    smt.push_byte(10u8) // 1. Same (delta=10)
+    smt.push_byte(65u8); smt.push_byte(1u8) // 2. SameLocals1StackItem (delta=1, Integer)
+    smt.push_byte(247u8); smt.push_u16_be(100u16); smt.push_byte(7u8); smt.push_u16_be(str_cls) // 3. SameLocals1StackItemExtended (Object String)
+    smt.push_byte(249u8); smt.push_u16_be(4u16) // 4. Chop (chop_count=2)
+    smt.push_byte(251u8); smt.push_u16_be(80u16) // 5. SameExtended (delta=80)
+    smt.push_byte(253u8); smt.push_u16_be(5u16); smt.push_byte(4u8); smt.push_byte(3u8) // 6. Append 2 (Long, Double)
+    smt.push_byte(255u8); smt.push_u16_be(12u16); smt.push_u16_be(2u16); smt.push_byte(6u8); smt.push_byte(8u8); smt.push_u16_be(0u16); smt.push_u16_be(1u16); smt.push_byte(5u8) // 7. Full (UninitializedThis, Uninitialized(0) | Null)
+
+    let lvt_name: u16 = w.add_utf8("LocalVariableTable")?
+    let lvt: std.bytes.Bytes = std.bytes.Bytes.new()
+    lvt.push_u16_be(1u16)
+    lvt.push_u16_be(0u16); lvt.push_u16_be(1u16); lvt.push_u16_be(lv_name); lvt.push_u16_be(lv_desc); lvt.push_u16_be(0u16)
+
+    let code_sub: Vec<RawAttribute> = Vec.new()
+    code_sub.push(w.make_line_number_table([LineNumberEntry { start_pc: 0u16, line_number: 42u16 }])?)
+    code_sub.push(RawAttribute { name_index: smt_name, payload: std.bytes.Bytes.into_vec(move smt) })
+    code_sub.push(RawAttribute { name_index: lvt_name, payload: std.bytes.Bytes.into_vec(move lvt) })
+
+    let m_attrs: Vec<RawAttribute> = Vec.new()
+    m_attrs.push(w.make_code(1u16, 1u16, [0xB1u8], [], code_sub)?)
+    let exc_name: u16 = w.add_utf8("Exceptions")?
+    let exc_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    exc_b.push_u16_be(1u16); exc_b.push_u16_be(obj_cls)
+    m_attrs.push(RawAttribute { name_index: exc_name, payload: std.bytes.Bytes.into_vec(move exc_b) })
+    let mp_name: u16 = w.add_utf8("MethodParameters")?
+    let mp_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    mp_b.push_byte(1u8); mp_b.push_u16_be(comp_name); mp_b.push_u16_be(ACC_FINAL)
+    m_attrs.push(RawAttribute { name_index: mp_name, payload: std.bytes.Bytes.into_vec(move mp_b) })
+    w.add_method(ACC_PUBLIC, "work", "(I)V", move m_attrs)?
+
+    // Class attributes: SourceFile, InnerClasses, EnclosingMethod, NestHost, NestMembers, PermittedSubclasses, Record, Custom Unknown
+    w.add_source_file("FullAttrs.java")?
+    let ic_name: u16 = w.add_utf8("InnerClasses")?
+    let ic_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ic_b.push_u16_be(1u16); ic_b.push_u16_be(inner_cls); ic_b.push_u16_be(w.this_class); ic_b.push_u16_be(inner_name); ic_b.push_u16_be(ACC_PUBLIC | ACC_STATIC)
+    w.attributes.push(RawAttribute { name_index: ic_name, payload: std.bytes.Bytes.into_vec(move ic_b) })
+
+    let em_name: u16 = w.add_utf8("EnclosingMethod")?
+    let em_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    em_b.push_u16_be(obj_cls); em_b.push_u16_be(enc_nt)
+    w.attributes.push(RawAttribute { name_index: em_name, payload: std.bytes.Bytes.into_vec(move em_b) })
+
+    let nh_name: u16 = w.add_utf8("NestHost")?
+    let nh_b: std.bytes.Bytes = std.bytes.Bytes.new(); nh_b.push_u16_be(obj_cls)
+    w.attributes.push(RawAttribute { name_index: nh_name, payload: std.bytes.Bytes.into_vec(move nh_b) })
+
+    let nm_name: u16 = w.add_utf8("NestMembers")?
+    let nm_b: std.bytes.Bytes = std.bytes.Bytes.new(); nm_b.push_u16_be(1u16); nm_b.push_u16_be(inner_cls)
+    w.attributes.push(RawAttribute { name_index: nm_name, payload: std.bytes.Bytes.into_vec(move nm_b) })
+
+    let ps_name: u16 = w.add_utf8("PermittedSubclasses")?
+    let ps_b: std.bytes.Bytes = std.bytes.Bytes.new(); ps_b.push_u16_be(1u16); ps_b.push_u16_be(sub_cls)
+    w.attributes.push(RawAttribute { name_index: ps_name, payload: std.bytes.Bytes.into_vec(move ps_b) })
+
+    let rec_name: u16 = w.add_utf8("Record")?
+    let rec_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    rec_b.push_u16_be(1u16); rec_b.push_u16_be(comp_name); rec_b.push_u16_be(comp_desc); rec_b.push_u16_be(0u16)
+    w.attributes.push(RawAttribute { name_index: rec_name, payload: std.bytes.Bytes.into_vec(move rec_b) })
+
+    let unk_name: u16 = w.add_utf8("CustomVendorAttr")?
+    w.attributes.push(RawAttribute { name_index: unk_name, payload: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] })
+
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    assert cf.fields[0u64].attributes.len() == 5u64
+    assert cf.fields[0u64].attributes[0u64].data == .ConstantValue(int_val)
+    assert cf.fields[0u64].attributes[2u64].data is .RuntimeVisibleAnnotations(_)
+    assert cf.fields[0u64].attributes[3u64].data == .Synthetic
+    assert cf.fields[0u64].attributes[4u64].data == .Deprecated
+
+    match cf.methods[0u64].attributes[0u64].data {
+        .Code(c) => {
+            assert c.attributes.len() == 3u64
+            match c.attributes[1u64].data {
+                .StackMapTable(frames) => {
+                    assert frames.len() == 7u64
+                    assert frames[0u64] == .Same { offset_delta: 10u16 }
+                    assert frames[1u64] == .SameLocals1StackItem { offset_delta: 1u16, stack: .Integer }
+                    assert frames[2u64] == .SameLocals1StackItemExtended { offset_delta: 100u16, stack: .Object { class_index: str_cls } }
+                    assert frames[3u64] == .Chop { offset_delta: 4u16, chop_count: 2u8 }
+                    assert frames[4u64] == .SameExtended { offset_delta: 80u16 }
+                    assert frames[5u64] is .Append { offset_delta: 5u16, .. }
+                    assert frames[6u64] is .Full { offset_delta: 12u16, .. }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert cf.attributes.len() == 8u64
+    assert cf.attributes[6u64].data is .Record(_)
+    assert cf.attributes[7u64].data is .Unknown { .. }
+
+    // Byte-for-byte round-trip via write_class!
+    let rt: Vec<u8> = write_class(cf, bytes.view_of())
+    assert std.bytes.eq(rt.view_of(), bytes.view_of())
+}
+
+test "attributes: Java 9+ module-info.class (Module, ModulePackages, ModuleMainClass)" {
+    let w: ClassWriter = ClassWriter.new(61u16, 0u16)
+    w.set_header(ACC_MODULE, "module-info", "")?
+    let self_mod: u16 = w.add_module("com.example.app")?
+    let base_mod: u16 = w.add_module("java.base")?
+    let ver_str: u16 = w.add_utf8("21.0.1")?
+    let pkg_api: u16 = w.add_package("com/example/app/api")?
+    let svc_cls: u16 = w.add_class("com/example/app/Service")?
+    let impl_cls: u16 = w.add_class("com/example/app/ServiceImpl")?
+    let main_cls: u16 = w.add_class("com/example/app/Main")?
+
+    let mod_attr_name: u16 = w.add_utf8("Module")?
+    let mb: std.bytes.Bytes = std.bytes.Bytes.new()
+    mb.push_u16_be(self_mod); mb.push_u16_be(ACC_OPEN); mb.push_u16_be(ver_str)
+    mb.push_u16_be(1u16); mb.push_u16_be(base_mod); mb.push_u16_be(ACC_MANDATED); mb.push_u16_be(ver_str) // requires
+    mb.push_u16_be(1u16); mb.push_u16_be(pkg_api); mb.push_u16_be(0u16); mb.push_u16_be(0u16) // exports
+    mb.push_u16_be(0u16) // opens
+    mb.push_u16_be(1u16); mb.push_u16_be(svc_cls) // uses
+    mb.push_u16_be(1u16); mb.push_u16_be(svc_cls); mb.push_u16_be(1u16); mb.push_u16_be(impl_cls) // provides
+    w.attributes.push(RawAttribute { name_index: mod_attr_name, payload: std.bytes.Bytes.into_vec(move mb) })
+
+    let mp_name: u16 = w.add_utf8("ModulePackages")?
+    let mpb: std.bytes.Bytes = std.bytes.Bytes.new(); mpb.push_u16_be(1u16); mpb.push_u16_be(pkg_api)
+    w.attributes.push(RawAttribute { name_index: mp_name, payload: std.bytes.Bytes.into_vec(move mpb) })
+
+    let mm_name: u16 = w.add_utf8("ModuleMainClass")?
+    let mmb: std.bytes.Bytes = std.bytes.Bytes.new(); mmb.push_u16_be(main_cls)
+    w.attributes.push(RawAttribute { name_index: mm_name, payload: std.bytes.Bytes.into_vec(move mmb) })
+
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    assert cf.access_flags.is_module()
+    assert cf.super_class == 0u16
+    assert cf.attributes.len() == 3u64
+    match cf.attributes[0u64].data {
+        .Module(m) => {
+            assert m.access_flags.is_open()
+            assert m.module_requires.len() == 1u64
+            assert m.exports.len() == 1u64
+            assert m.uses.len() == 1u64
+            assert m.provides.len() == 1u64
+        },
+        _ => assert false,
+    }
+    let rt: Vec<u8> = write_class(cf, bytes.view_of())
+    assert std.bytes.eq(rt.view_of(), bytes.view_of())
+}
+
+test "attributes: RuntimeInvisibleAnnotations, ParameterAnnotations, TypeAnnotations, AnnotationDefault, LocalVariableTypeTable, SourceDebugExtension" {
+    let w: ClassWriter = ClassWriter.new(65u16, 0u16)
+    w.set_header(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT | ACC_ANNOTATION, "demo/RichAnn", "java/lang/Object")?
+    let ann_type: u16 = w.add_utf8("Ldemo/Meta;")?
+    let nested_type: u16 = w.add_utf8("Ldemo/Inner;")?
+    let enum_desc: u16 = w.add_utf8("Ldemo/Color;")?
+    let enum_const: u16 = w.add_utf8("RED")?
+    let cls_desc: u16 = w.add_utf8("Ljava/lang/String;")?
+    let k_b: u16 = w.add_utf8("b")?
+    let k_c: u16 = w.add_utf8("c")?
+    let k_d: u16 = w.add_utf8("d")?
+    let k_f: u16 = w.add_utf8("f")?
+    let k_j: u16 = w.add_utf8("j")?
+    let k_s: u16 = w.add_utf8("s")?
+    let k_z: u16 = w.add_utf8("z")?
+    let k_e: u16 = w.add_utf8("e")?
+    let k_cls: u16 = w.add_utf8("cls")?
+    let k_sub: u16 = w.add_utf8("sub")?
+    let iv: u16 = w.add_integer(1i32)?
+    let dv: u16 = w.add_double(1.5f64)?
+    let fv: u16 = w.add_float(2.5f32)?
+    let lv: u16 = w.add_long(999i64)?
+    let var_name: u16 = w.add_utf8("items")?
+    let var_sig: u16 = w.add_utf8("Ljava/util/List<Ljava/lang/String;>;")?
+
+    // AnnotationDefault + RuntimeVisibleParameterAnnotations + RuntimeVisibleTypeAnnotations on a method
+    let m_attrs: Vec<RawAttribute> = Vec.new()
+    let ad_name: u16 = w.add_utf8("AnnotationDefault")?
+    let ad_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ad_b.push_byte(0x40u8) // '@' nested annotation with all element_value variants
+    ad_b.push_u16_be(ann_type)
+    ad_b.push_u16_be(10u16)
+    ad_b.push_u16_be(k_b); ad_b.push_byte(0x42u8); ad_b.push_u16_be(iv)
+    ad_b.push_u16_be(k_c); ad_b.push_byte(0x43u8); ad_b.push_u16_be(iv)
+    ad_b.push_u16_be(k_d); ad_b.push_byte(0x44u8); ad_b.push_u16_be(dv)
+    ad_b.push_u16_be(k_f); ad_b.push_byte(0x46u8); ad_b.push_u16_be(fv)
+    ad_b.push_u16_be(k_j); ad_b.push_byte(0x4Au8); ad_b.push_u16_be(lv)
+    ad_b.push_u16_be(k_s); ad_b.push_byte(0x53u8); ad_b.push_u16_be(iv)
+    ad_b.push_u16_be(k_z); ad_b.push_byte(0x5Au8); ad_b.push_u16_be(iv)
+    ad_b.push_u16_be(k_e); ad_b.push_byte(0x65u8); ad_b.push_u16_be(enum_desc); ad_b.push_u16_be(enum_const)
+    ad_b.push_u16_be(k_cls); ad_b.push_byte(0x63u8); ad_b.push_u16_be(cls_desc)
+    ad_b.push_u16_be(k_sub); ad_b.push_byte(0x40u8); ad_b.push_u16_be(nested_type); ad_b.push_u16_be(0u16)
+    m_attrs.push(RawAttribute { name_index: ad_name, payload: std.bytes.Bytes.into_vec(move ad_b) })
+
+    let rvpa_name: u16 = w.add_utf8("RuntimeVisibleParameterAnnotations")?
+    let rvpa_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    rvpa_b.push_byte(1u8) // 1 param
+    rvpa_b.push_u16_be(1u16); rvpa_b.push_u16_be(nested_type); rvpa_b.push_u16_be(0u16)
+    m_attrs.push(RawAttribute { name_index: rvpa_name, payload: std.bytes.Bytes.into_vec(move rvpa_b) })
+
+    let rvta_name: u16 = w.add_utf8("RuntimeVisibleTypeAnnotations")?
+    let rvta_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    rvta_b.push_u16_be(1u16)
+    rvta_b.push_byte(0x16u8); rvta_b.push_byte(0u8) // FormalParameter(0)
+    rvta_b.push_byte(2u8) // path len 2
+    rvta_b.push_byte(0u8); rvta_b.push_byte(0u8) // DeeperArray
+    rvta_b.push_byte(3u8); rvta_b.push_byte(0u8) // TypeArgument(0)
+    rvta_b.push_u16_be(nested_type); rvta_b.push_u16_be(0u16)
+    m_attrs.push(RawAttribute { name_index: rvta_name, payload: std.bytes.Bytes.into_vec(move rvta_b) })
+
+    // Code with LocalVariableTypeTable
+    let lvtt_name: u16 = w.add_utf8("LocalVariableTypeTable")?
+    let lvtt_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    lvtt_b.push_u16_be(1u16)
+    lvtt_b.push_u16_be(0u16); lvtt_b.push_u16_be(1u16); lvtt_b.push_u16_be(var_name); lvtt_b.push_u16_be(var_sig); lvtt_b.push_u16_be(0u16)
+    let code_sub: Vec<RawAttribute> = Vec.new()
+    code_sub.push(RawAttribute { name_index: lvtt_name, payload: std.bytes.Bytes.into_vec(move lvtt_b) })
+    m_attrs.push(w.make_code(1u16, 1u16, [0xB1u8], [], code_sub)?)
+    w.add_method(ACC_PUBLIC, "meta", "(I)V", move m_attrs)?
+
+    // Class attributes: RuntimeInvisibleAnnotations + SourceDebugExtension
+    let ria_name: u16 = w.add_utf8("RuntimeInvisibleAnnotations")?
+    let ria_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ria_b.push_u16_be(1u16); ria_b.push_u16_be(nested_type); ria_b.push_u16_be(0u16)
+    w.attributes.push(RawAttribute { name_index: ria_name, payload: std.bytes.Bytes.into_vec(move ria_b) })
+
+    let sde_name: u16 = w.add_utf8("SourceDebugExtension")?
+    w.attributes.push(RawAttribute { name_index: sde_name, payload: encode_mutf8("SMAP\nRichAnn.kt\nKotlin\n*E\n") })
+
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    assert cf.methods[0u64].attributes.len() == 4u64
+    assert cf.methods[0u64].attributes[0u64].data is .AnnotationDefault(_)
+    assert cf.methods[0u64].attributes[1u64].data is .RuntimeVisibleParameterAnnotations(_)
+    assert cf.methods[0u64].attributes[2u64].data is .RuntimeVisibleTypeAnnotations(_)
+    assert cf.attributes.len() == 2u64
+    assert cf.attributes[0u64].data is .RuntimeInvisibleAnnotations(_)
+    assert cf.attributes[1u64].data is .SourceDebugExtension(_)
+
+    let rt: Vec<u8> = write_class(cf, bytes.view_of())
+    assert std.bytes.eq(rt.view_of(), bytes.view_of())
+}

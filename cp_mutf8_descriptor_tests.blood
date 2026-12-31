@@ -1,0 +1,309 @@
+/// Tests for Modified UTF-8 (`mutf8.blood`), Constant Pool all 17 tags (`cp.blood`),
+/// and JVMS §4.3 Descriptors & §4.7.9.1 Generic Signatures (`descriptor.blood`).
+namespace java_classfile
+
+// --- Modified UTF-8 tests ---
+
+test "mutf8: pure ASCII fast path and BMP multi-byte" {
+    let ascii: [u8] = "java/lang/Object"
+    assert classify_mutf8(ascii) == .DirectUtf8
+    assert is_valid_mutf8(ascii)
+    assert decode_mutf8(ascii)? == "java/lang/Object"
+    assert std.bytes.eq(encode_mutf8("java/lang/Object").view_of(), ascii)
+
+    // 2-byte BMP (é = U+00E9 -> 0xC3 0xA9) and 3-byte BMP (€ = U+20AC -> 0xE2 0x82 0xAC)
+    let bmp: [u8; 5] = [0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8]
+    assert classify_mutf8(bmp) == .DirectUtf8
+    let decoded: str = decode_mutf8(bmp)?
+    assert decoded == "é€"
+    assert std.bytes.eq(encode_mutf8(decoded).view_of(), bmp)
+}
+
+test "mutf8: encoded NUL (0xC0 0x80) and emoji surrogate pairs (CESU-8)" {
+    // "a\0b" encoded in MUTF-8: 0x61, 0xC0, 0x80, 0x62
+    let nul_mutf8: [u8; 4] = [0x61u8, 0xC0u8, 0x80u8, 0x62u8]
+    assert classify_mutf8(nul_mutf8) == .NeedsDecode
+    let s_nul: str = decode_mutf8(nul_mutf8)?
+    assert s_nul.len() == 3u64
+    let sb: [u8] = s_nul
+    assert sb[0u64] == 0x61u8 && sb[1u64] == 0x00u8 && sb[2u64] == 0x62u8
+    let re_nul: Vec<u8> = encode_mutf8(s_nul)
+    assert std.bytes.eq(re_nul.view_of(), nul_mutf8)
+
+    // U+1F600 (😀): high surrogate U+D83D (ED A0 BD), low surrogate U+DE00 (ED B8 80)
+    let emoji_mutf8: [u8; 6] = [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]
+    assert classify_mutf8(emoji_mutf8) == .NeedsDecode
+    let s_emoji: str = decode_mutf8(emoji_mutf8)?
+    assert s_emoji == "😀"
+    let re_emoji: Vec<u8> = encode_mutf8(s_emoji)
+    assert std.bytes.eq(re_emoji.view_of(), emoji_mutf8)
+
+    // Mixed: ASCII + NUL + BMP + U+1F4A9 (💩 = ED A0 BD ED B2 A9)
+    let mixed_in: [u8; 13] = [
+        0x4Au8, 0xC0u8, 0x80u8, 0xC3u8, 0xA9u8,
+        0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB2u8, 0xA9u8, 0x21u8, 0x21u8,
+    ]
+    let mixed_str: str = decode_mutf8(mixed_in)?
+    let re_mixed: Vec<u8> = encode_mutf8(mixed_str)
+    assert std.bytes.eq(re_mixed.view_of(), mixed_in)
+}
+
+test "mutf8: rejects raw NUL, 4-byte UTF-8, unpaired surrogates, overlong sequences" {
+    // Raw 0x00 is illegal in MUTF-8
+    let raw_nul: [u8; 2] = [0x41u8, 0x00u8]
+    assert classify_mutf8(raw_nul) == .Invalid { at: 1u64 }
+
+    // Standard 4-byte UTF-8 (F0 9F 98 80) is illegal in MUTF-8
+    let utf8_4: [u8; 4] = [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+    assert classify_mutf8(utf8_4) == .Invalid { at: 0u64 }
+
+    // Unpaired high surrogate (from cafebabe comment: 0xED 0xAA 0xB9 followed by non-low-surrogate)
+    let unpaired_hi: [u8; 6] = [0xEDu8, 0xAAu8, 0xB9u8, 0xEBu8, 0xABu8, 0xB4u8]
+    assert !is_valid_mutf8(unpaired_hi)
+
+    // Unpaired low surrogate (0xED 0xB0 0x80)
+    let unpaired_lo: [u8; 3] = [0xEDu8, 0xB0u8, 0x80u8]
+    assert !is_valid_mutf8(unpaired_lo)
+
+    // Overlong 2-byte (0xC0 0x81) and overlong 3-byte (0xE0 0x80 0x80)
+    let overlong2: [u8; 2] = [0xC0u8, 0x81u8]
+    assert !is_valid_mutf8(overlong2)
+    let overlong3: [u8; 3] = [0xE0u8, 0x80u8, 0x80u8]
+    assert !is_valid_mutf8(overlong3)
+
+    let r: Result<str, ParseError> = try decode_mutf8(unpaired_hi)
+    assert r is .Err(.InvalidModifiedUtf8 { .. })
+}
+
+// --- Constant Pool tests (all 17 tags, 2-slot Long/Double, version gates, cycles) ---
+
+test "cp: all 17 tags parsed and validated including 2-slot Long/Double and MUTF-8" {
+    let w: ClassWriter = ClassWriter.new(65u16, 0u16)
+    w.set_header(ACC_PUBLIC | ACC_SUPER, "com/example/AllTags", "java/lang/Object")?
+
+    let i_idx: u16 = w.add_integer(-123456789i32)?
+    let f_idx: u16 = w.add_float(3.25f32)?
+    let l_idx: u16 = w.add_long(9_000_000_000_000i64)?
+    let d_idx: u16 = w.add_double(2.718281828459045f64)?
+    let s_idx: u16 = w.add_string("hi😀")?
+    let fref_idx: u16 = w.add_fieldref("com/example/AllTags", "count", "I")?
+    let mref_idx: u16 = w.add_methodref("java/lang/Object", "<init>", "()V")?
+    let imref_idx: u16 = w.add_interface_methodref("java/lang/Runnable", "run", "()V")?
+    let mh_field: u16 = w.add_method_handle(.GetStatic, fref_idx)?
+    let mh_meth: u16 = w.add_method_handle(.InvokeStatic, mref_idx)?
+    let mh_iface: u16 = w.add_method_handle(.InvokeInterface, imref_idx)?
+    let mt_idx: u16 = w.add_method_type("(ILjava/lang/String;)Z")?
+    let dyn_idx: u16 = w.add_dynamic(0u16, "constVal", "I")?
+    let indy_idx: u16 = w.add_invoke_dynamic(0u16, "apply", "()Ljava/lang/Runnable;")?
+    let mod_idx: u16 = w.add_module("com.example.mod")?
+    let pkg_idx: u16 = w.add_package("com/example/pkg")?
+
+    // Add BootstrapMethods attribute with 1 entry so Dynamic and InvokeDynamic validate cleanly
+    let bsm_name: u16 = w.add_utf8("BootstrapMethods")?
+    let bsm_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bsm_buf.push_u16_be(1u16)
+    bsm_buf.push_u16_be(mh_meth)
+    bsm_buf.push_u16_be(2u16)
+    bsm_buf.push_u16_be(mt_idx)
+    bsm_buf.push_u16_be(s_idx)
+    w.attributes.push(RawAttribute { name_index: bsm_name, payload: std.bytes.Bytes.into_vec(move bsm_buf) })
+
+    let bytes: Vec<u8> = w.to_bytes()?
+    let cf: ClassFile = parse_class(bytes.view_of())?
+    assert cf.major_version == 65u16
+    assert cf.this_class_name(bytes.view_of())? == "com/example/AllTags"
+    assert cf.super_class_name(bytes.view_of())? == .Some("java/lang/Object")
+
+    // Verify 2-slot Long and Double consume the next slot with .Unused
+    assert cf.constant_pool.get(i_idx)? == .Integer(-123456789i32)
+    assert cf.constant_pool.get(f_idx)? == .Float(3.25f32)
+    assert cf.constant_pool.get(l_idx)? == .Long(9_000_000_000_000i64)
+    assert cf.constant_pool.get(l_idx + 1u16)? == .Unused
+    assert cf.constant_pool.get(d_idx)? == .Double(2.718281828459045f64)
+    assert cf.constant_pool.get(d_idx + 1u16)? == .Unused
+
+    // Verify transcoded emoji string in CONSTANT_String
+    match cf.constant_pool.get(s_idx)? {
+        .String { string_index } => {
+            assert cf.constant_pool.utf8_str(string_index, bytes.view_of())? == "hi😀"
+        },
+        _ => assert false,
+    }
+    assert cf.constant_pool.get(mh_field)? == .MethodHandle { reference_kind: .GetStatic, reference_index: fref_idx }
+    assert cf.constant_pool.get(mh_iface)? == .MethodHandle { reference_kind: .InvokeInterface, reference_index: imref_idx }
+    assert cf.constant_pool.get(mt_idx)? is .MethodType { .. }
+    assert cf.constant_pool.get(dyn_idx)? is .Dynamic { bootstrap_method_attr_index: 0u16, .. }
+    assert cf.constant_pool.get(indy_idx)? is .InvokeDynamic { bootstrap_method_attr_index: 0u16, .. }
+    assert cf.constant_pool.module_name(mod_idx, bytes.view_of())? == "com.example.mod"
+    assert cf.constant_pool.package_name(pkg_idx, bytes.view_of())? == "com/example/pkg"
+    assert cf.constant_pool.has_dynamic
+}
+
+test "cp: rejects self-reference cycle, out-of-bounds index, Long overflow, version-gated tags" {
+    // 1. Self-reference: #1 = Class(#1)
+    let cyc: std.bytes.Bytes = std.bytes.Bytes.new()
+    cyc.push_u32_be(CLASS_MAGIC)
+    cyc.push_u16_be(0u16)
+    cyc.push_u16_be(61u16)
+    cyc.push_u16_be(2u16) // cp count = 2 (slot 0 + slot 1)
+    cyc.push_byte(CP_TAG_CLASS)
+    cyc.push_u16_be(1u16) // self-reference!
+    let r_cyc: Result<ClassFile, ParseError> = try parse_class(cyc.view_of())
+    assert r_cyc is .Err(.ConstantPoolCycle { index: 1u16 })
+
+    // 2. Long at last slot overflowing constant_pool_count
+    let ovf: std.bytes.Bytes = std.bytes.Bytes.new()
+    ovf.push_u32_be(CLASS_MAGIC)
+    ovf.push_u16_be(0u16)
+    ovf.push_u16_be(61u16)
+    ovf.push_u16_be(2u16) // cp count = 2; Long at #1 needs #1 and #2 -> overflow!
+    ovf.push_byte(CP_TAG_LONG)
+    ovf.push_u64_be(42u64)
+    let r_ovf: Result<ClassFile, ParseError> = try parse_class(ovf.view_of())
+    assert r_ovf is .Err(.ConstantPoolOverflow { cp_index: 1u16, count: 2u16 })
+
+    // 3. CONSTANT_Dynamic (tag 17) disallowed on Java 8 (major 52 < 55)
+    let v52: std.bytes.Bytes = std.bytes.Bytes.new()
+    v52.push_u32_be(CLASS_MAGIC)
+    v52.push_u16_be(0u16)
+    v52.push_u16_be(52u16)
+    v52.push_u16_be(2u16)
+    v52.push_byte(CP_TAG_DYNAMIC)
+    v52.push_u16_be(0u16)
+    v52.push_u16_be(1u16)
+    let r_v52: Result<ClassFile, ParseError> = try parse_class(v52.view_of())
+    assert r_v52 is .Err(.InvalidConstantTag { tag: 17u8, cp_index: 1u16, major: 52u16 })
+
+    // 4. cafebabe issue #61 regression: NameAndType descriptor is invalid UTF-8 (0xFF)
+    let issue61: [u8; 94] = [
+        0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0x00u8, 0x00u8, 0x00u8, 0x34u8,
+        0x00u8, 0x09u8, 0x01u8, 0x00u8, 0x01u8, 0x41u8, 0x07u8, 0x00u8,
+        0x01u8, 0x01u8, 0x00u8, 0x10u8, 0x6Au8, 0x61u8, 0x76u8, 0x61u8,
+        0x2Fu8, 0x6Cu8, 0x61u8, 0x6Eu8, 0x67u8, 0x2Fu8, 0x4Fu8, 0x62u8,
+        0x6Au8, 0x65u8, 0x63u8, 0x74u8, 0x07u8, 0x00u8, 0x03u8, 0x01u8,
+        0x00u8, 0x0Fu8, 0x45u8, 0x6Eu8, 0x63u8, 0x6Cu8, 0x6Fu8, 0x73u8,
+        0x69u8, 0x6Eu8, 0x67u8, 0x4Du8, 0x65u8, 0x74u8, 0x68u8, 0x6Fu8,
+        0x64u8, 0x01u8, 0x00u8, 0x01u8, 0x6Du8, 0x01u8, 0x00u8, 0x01u8,
+        0xFFu8, 0x0Cu8, 0x00u8, 0x06u8, 0x00u8, 0x07u8, 0x00u8, 0x21u8,
+        0x00u8, 0x02u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x05u8, 0x00u8, 0x00u8,
+        0x00u8, 0x04u8, 0x00u8, 0x04u8, 0x00u8, 0x08u8,
+    ]
+    let r_i61: Result<ClassFile, ParseError> = try parse_class(issue61)
+    assert r_i61 is .Err(.InvalidUtf8Entry { index: 7u16 })
+
+    // 5. MethodHandle InvokeStatic -> InterfaceMethodref allowed on v52 (Java 8) but rejected on v51 (Java 7)
+    let w52: ClassWriter = ClassWriter.new(52u16, 0u16)
+    w52.set_header(ACC_PUBLIC, "demo/Mh52", "java/lang/Object")?
+    let imr52: u16 = w52.add_interface_methodref("java/lang/Runnable", "run", "()V")?
+    let _ = w52.add_method_handle(.InvokeStatic, imr52)?
+    let b52: Vec<u8> = w52.to_bytes()?
+    let cf52: ClassFile = parse_class(b52.view_of())?
+    assert cf52.major_version == 52u16
+
+    let w51: ClassWriter = ClassWriter.new(51u16, 0u16)
+    w51.set_header(ACC_PUBLIC, "demo/Mh51", "java/lang/Object")?
+    let imr51: u16 = w51.add_interface_methodref("java/lang/Runnable", "run", "()V")?
+    let _ = w51.add_method_handle(.InvokeStatic, imr51)?
+    let b51: Vec<u8> = w51.to_bytes()?
+    let r51: Result<ClassFile, ParseError> = try parse_class(b51.view_of())
+    assert r51 is .Err(.InvalidConstantType { .. })
+
+    // 6. Unpaired surrogate in CONSTANT_String literal is preserved as Utf8Bytes (cafebabe parity)
+    let wsur: ClassWriter = ClassWriter.new(61u16, 0u16)
+    wsur.set_header(ACC_PUBLIC, "demo/SurrogateStr", "java/lang/Object")?
+    let raw_idx: u16 = wsur.cp.len().to_u16()
+    wsur.cp.push(.Utf8Raw([0xEDu8, 0xAAu8, 0xB9u8]))
+    let str_idx: u16 = wsur.cp.len().to_u16()
+    wsur.cp.push(.String(raw_idx))
+    let bsur: Vec<u8> = wsur.to_bytes()?
+    let cfsur: ClassFile = parse_class(bsur.view_of())?
+    assert cfsur.constant_pool.get(raw_idx)? is .Utf8Bytes { .. }
+    assert cfsur.constant_pool.get(str_idx)? == .String { string_index: raw_idx }
+}
+
+// --- Descriptor & Generic Signature tests ---
+
+test "descriptors: field and method parsing, round-trip, and validation" {
+    let fd1: FieldDescriptor = parse_field_descriptor("I")?
+    assert fd1.dimensions == 0u8
+    assert fd1.field_type == .Base(.Int)
+    assert fd1.to_descriptor_str() == "I"
+
+    let fd2: FieldDescriptor = parse_field_descriptor("[[Ljava/lang/String;")?
+    assert fd2.dimensions == 2u8
+    assert fd2.field_type == .Object("java/lang/String")
+    assert fd2.to_descriptor_str() == "[[Ljava/lang/String;"
+
+    let md: MethodDescriptor = parse_method_descriptor("(I[Ljava/lang/String;D)Z")?
+    assert md.parameters.len() == 3u64
+    assert md.parameters[0u64] == FieldDescriptor { dimensions: 0u8, field_type: .Base(.Int) }
+    assert md.parameters[1u64] == FieldDescriptor { dimensions: 1u8, field_type: .Object("java/lang/String") }
+    assert md.parameters[2u64] == FieldDescriptor { dimensions: 0u8, field_type: .Base(.Double) }
+    assert md.return_type == .Field(FieldDescriptor { dimensions: 0u8, field_type: .Base(.Boolean) })
+    assert md.to_descriptor_str() == "(I[Ljava/lang/String;D)Z"
+
+    let all_prim: MethodDescriptor = parse_method_descriptor("(BCDFIJSZ)V")?
+    assert all_prim.parameters.len() == 8u64
+    assert all_prim.return_type == .Void
+    assert all_prim.to_descriptor_str() == "(BCDFIJSZ)V"
+
+    // 255 array dimensions ok, 256 rejected
+    let d255: str = ""
+    let k: u64 = 0u64
+    while k < 255u64 { d255.push("["); k = k + 1u64 }
+    d255.push("J")
+    let parsed_255: FieldDescriptor = parse_field_descriptor(d255)?
+    assert parsed_255.dimensions == 255u8
+
+    let d256: str = "["
+    d256.push(d255)
+    assert !is_field_descriptor_bytes(d256)
+
+    // Invalid field & method descriptors rejected
+    assert !is_field_descriptor_bytes("")
+    assert !is_field_descriptor_bytes("V")
+    assert !is_field_descriptor_bytes("L;")
+    assert !is_field_descriptor_bytes("Ljava/lang/Object")
+    assert !is_field_descriptor_bytes("Iextra")
+    assert !is_method_descriptor_bytes("(V)V")
+    assert !is_method_descriptor_bytes("()")
+    assert !is_method_descriptor_bytes("()VV")
+}
+
+test "signatures: class, method, field generic signatures and MAX_DEPTH" {
+    let cs: ClassSignature = parse_class_signature(
+        "<T:Ljava/lang/Comparable<TT;>;U::Ljava/io/Serializable;>Ljava/lang/Object;Ljava/util/List<+TT;>;"
+    )?
+    assert cs.type_parameters.len() == 2u64
+    assert cs.type_parameters[0u64].identifier == "T"
+    assert cs.type_parameters[0u64].class_bound.is_some()
+    assert cs.type_parameters[1u64].identifier == "U"
+    assert cs.type_parameters[1u64].class_bound.is_none()
+    assert cs.type_parameters[1u64].interface_bounds.len() == 1u64
+    assert cs.superclass.package_specifier == "java/lang"
+    assert cs.superclass.simple.name == "Object"
+    assert cs.superinterfaces.len() == 1u64
+    assert cs.superinterfaces[0u64].simple.name == "List"
+
+    let ms: MethodSignature = parse_method_signature(
+        "<E:Ljava/lang/Throwable;>(Ljava/util/Map<Ljava/lang/String;*-Ljava/lang/Number;>.Entry<Ljava/lang/String;Ljava/lang/Integer;>;[I)TT;^TE;^Ljava/io/IOException;"
+    )?
+    assert ms.type_parameters.len() == 1u64
+    assert ms.parameters.len() == 2u64
+    assert ms.throws.len() == 2u64
+    assert ms.throws[0u64] == .TypeVariable("E")
+
+    let fs: ReferenceTypeSignature = parse_field_signature("Ljava/util/Optional<[[Ljava/lang/String;>;")?
+    assert fs is .Class(_)
+
+    // Exceeding MAX_DEPTH fails with MaxDepthExceeded instead of recursing unboundedly
+    let deep: str = ""
+    let d: u64 = 0u64
+    while d < 80u64 { deep.push("LA<"); d = d + 1u64 }
+    deep.push("LB;")
+    d = 0u64
+    while d < 80u64 { deep.push(">;"); d = d + 1u64 }
+    let r_depth: Result<ReferenceTypeSignature, ParseError> = try parse_field_signature(deep)
+    assert r_depth is .Err(.MaxDepthExceeded { .. })
+}

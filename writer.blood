@@ -1,0 +1,946 @@
+/// JVM `.class` file builder (`ClassWriter`) and full round-trip serializer (`write_class`).
+/// Produces 100% JVMS-compliant classfiles with Modified UTF-8 encoding, 2-slot Long/Double
+/// constant pool indexing, and structured attribute serialization.
+namespace java_classfile
+
+/// Owned Constant Pool entry stored by `ClassWriter`.
+@derive(Eq, Show)
+pub enum WriterCpEntry {
+    Zero,
+    Unused,
+    Utf8(str),
+    Utf8Raw(Vec<u8>),
+    Integer(i32),
+    Float(f32),
+    Long(i64),
+    Double(f64),
+    Class(u16),
+    String(u16),
+    Fieldref { class_index: u16, name_and_type_index: u16 },
+    Methodref { class_index: u16, name_and_type_index: u16 },
+    InterfaceMethodref { class_index: u16, name_and_type_index: u16 },
+    NameAndType { name_index: u16, descriptor_index: u16 },
+    MethodHandle { reference_kind: ReferenceKind, reference_index: u16 },
+    MethodType(u16),
+    Dynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 },
+    InvokeDynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 },
+    Module(u16),
+    Package(u16),
+}
+
+/// Owned attribute pair `(name_index, payload_bytes)` for `ClassWriter`.
+@derive(Eq, Show)
+pub struct RawAttribute {
+    pub name_index: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Owned field record for `ClassWriter`.
+@derive(Eq, Show)
+pub struct WriterField {
+    pub access_flags: u16,
+    pub name_index: u16,
+    pub descriptor_index: u16,
+    pub attributes: Vec<RawAttribute>,
+}
+
+/// Owned method record for `ClassWriter`.
+@derive(Eq, Show)
+pub struct WriterMethod {
+    pub access_flags: u16,
+    pub name_index: u16,
+    pub descriptor_index: u16,
+    pub attributes: Vec<RawAttribute>,
+}
+
+/// Mutable JVM `.class` file builder with deduplicated Constant Pool construction.
+@derive(Eq, Show)
+pub struct ClassWriter {
+    pub minor_version: u16,
+    pub major_version: u16,
+    pub cp: Vec<WriterCpEntry>,
+    pub utf8_index: Map<str, u16>,
+    pub class_index: Map<str, u16>,
+    pub access_flags: u16,
+    pub this_class: u16,
+    pub super_class: u16,
+    pub interfaces: Vec<u16>,
+    pub fields: Vec<WriterField>,
+    pub methods: Vec<WriterMethod>,
+    pub attributes: Vec<RawAttribute>,
+}
+
+/// Create a new `ClassWriter` targeting `major_version` (e.g. `61` for Java 17, `65` for Java 21).
+pub fn ClassWriter.new(major_version: u16, minor_version: u16) -> ClassWriter {
+    let cp: Vec<WriterCpEntry> = Vec.with_capacity(64u64)
+    cp.push(.Zero)
+    ClassWriter {
+        minor_version,
+        major_version,
+        cp,
+        utf8_index: Map.new(),
+        class_index: Map.new(),
+        access_flags: ACC_PUBLIC | ACC_SUPER,
+        this_class: 0u16,
+        super_class: 0u16,
+        interfaces: Vec.new(),
+        fields: Vec.new(),
+        methods: Vec.new(),
+        attributes: Vec.new(),
+    }
+}
+
+priv fn ClassWriter.push_cp(mut w: ClassWriter, move entry: WriterCpEntry) -> u16 fails { ParseError } {
+    let idx: u64 = w.cp.len()
+    if idx >= 65535u64 {
+        fail .InvalidWriterState
+    }
+    w.cp.push(move entry)
+    idx.to_u16()
+}
+
+/// Intern or add a `CONSTANT_Utf8` entry and return its 1-based constant pool index.
+pub fn ClassWriter.add_utf8(mut w: ClassWriter, s: str) -> u16 fails { ParseError } {
+    if w.utf8_index.lookup_str(s) is .Some(existing) {
+        return existing
+    }
+    let idx: u16 = w.push_cp(.Utf8(s.clone()))?
+    w.utf8_index.insert(s.clone(), idx)
+    idx
+}
+
+/// Add a `CONSTANT_Integer` entry.
+pub fn ClassWriter.add_integer(mut w: ClassWriter, v: i32) -> u16 fails { ParseError } {
+    w.push_cp(.Integer(v))?
+}
+
+/// Add a `CONSTANT_Float` entry.
+pub fn ClassWriter.add_float(mut w: ClassWriter, v: f32) -> u16 fails { ParseError } {
+    w.push_cp(.Float(v))?
+}
+
+/// Add a 2-slot `CONSTANT_Long` entry.
+pub fn ClassWriter.add_long(mut w: ClassWriter, v: i64) -> u16 fails { ParseError } {
+    if w.cp.len() + 2u64 > 65535u64 {
+        fail .InvalidWriterState
+    }
+    let idx: u16 = w.push_cp(.Long(v))?
+    let _ = w.push_cp(.Unused)?
+    idx
+}
+
+/// Add a 2-slot `CONSTANT_Double` entry.
+pub fn ClassWriter.add_double(mut w: ClassWriter, v: f64) -> u16 fails { ParseError } {
+    if w.cp.len() + 2u64 > 65535u64 {
+        fail .InvalidWriterState
+    }
+    let idx: u16 = w.push_cp(.Double(v))?
+    let _ = w.push_cp(.Unused)?
+    idx
+}
+
+/// Intern or add a `CONSTANT_Class` entry for binary name `name` (e.g. `"java/lang/Object"`).
+pub fn ClassWriter.add_class(mut w: ClassWriter, name: str) -> u16 fails { ParseError } {
+    if w.class_index.lookup_str(name) is .Some(existing) {
+        return existing
+    }
+    let name_idx: u16 = w.add_utf8(name)?
+    let idx: u16 = w.push_cp(.Class(name_idx))?
+    w.class_index.insert(name.clone(), idx)
+    idx
+}
+
+/// Add a `CONSTANT_String` literal entry.
+pub fn ClassWriter.add_string(mut w: ClassWriter, s: str) -> u16 fails { ParseError } {
+    let u_idx: u16 = w.add_utf8(s)?
+    w.push_cp(.String(u_idx))?
+}
+
+/// Add a `CONSTANT_NameAndType` entry.
+pub fn ClassWriter.add_name_and_type(mut w: ClassWriter, name: str, descriptor: str) -> u16 fails { ParseError } {
+    let n_idx: u16 = w.add_utf8(name)?
+    let d_idx: u16 = w.add_utf8(descriptor)?
+    w.push_cp(.NameAndType { name_index: n_idx, descriptor_index: d_idx })?
+}
+
+/// Add a `CONSTANT_Fieldref` entry.
+pub fn ClassWriter.add_fieldref(mut w: ClassWriter, cls: str, name: str, descriptor: str) -> u16 fails { ParseError } {
+    let c_idx: u16 = w.add_class(cls)?
+    let nt_idx: u16 = w.add_name_and_type(name, descriptor)?
+    w.push_cp(.Fieldref { class_index: c_idx, name_and_type_index: nt_idx })?
+}
+
+/// Add a `CONSTANT_Methodref` entry.
+pub fn ClassWriter.add_methodref(mut w: ClassWriter, cls: str, name: str, descriptor: str) -> u16 fails { ParseError } {
+    let c_idx: u16 = w.add_class(cls)?
+    let nt_idx: u16 = w.add_name_and_type(name, descriptor)?
+    w.push_cp(.Methodref { class_index: c_idx, name_and_type_index: nt_idx })?
+}
+
+/// Add a `CONSTANT_InterfaceMethodref` entry.
+pub fn ClassWriter.add_interface_methodref(mut w: ClassWriter, cls: str, name: str, descriptor: str) -> u16 fails { ParseError } {
+    let c_idx: u16 = w.add_class(cls)?
+    let nt_idx: u16 = w.add_name_and_type(name, descriptor)?
+    w.push_cp(.InterfaceMethodref { class_index: c_idx, name_and_type_index: nt_idx })?
+}
+
+/// Add a `CONSTANT_MethodHandle` entry.
+pub fn ClassWriter.add_method_handle(mut w: ClassWriter, kind: ReferenceKind, reference_index: u16) -> u16 fails { ParseError } {
+    w.push_cp(.MethodHandle { reference_kind: kind, reference_index })?
+}
+
+/// Add a `CONSTANT_MethodType` entry.
+pub fn ClassWriter.add_method_type(mut w: ClassWriter, descriptor: str) -> u16 fails { ParseError } {
+    let d_idx: u16 = w.add_utf8(descriptor)?
+    w.push_cp(.MethodType(d_idx))?
+}
+
+/// Add a `CONSTANT_Dynamic` entry.
+pub fn ClassWriter.add_dynamic(mut w: ClassWriter, bsm_index: u16, name: str, descriptor: str) -> u16 fails { ParseError } {
+    let nt_idx: u16 = w.add_name_and_type(name, descriptor)?
+    w.push_cp(.Dynamic { bootstrap_method_attr_index: bsm_index, name_and_type_index: nt_idx })?
+}
+
+/// Add a `CONSTANT_InvokeDynamic` entry.
+pub fn ClassWriter.add_invoke_dynamic(mut w: ClassWriter, bsm_index: u16, name: str, descriptor: str) -> u16 fails { ParseError } {
+    let nt_idx: u16 = w.add_name_and_type(name, descriptor)?
+    w.push_cp(.InvokeDynamic { bootstrap_method_attr_index: bsm_index, name_and_type_index: nt_idx })?
+}
+
+/// Add a `CONSTANT_Module` entry.
+pub fn ClassWriter.add_module(mut w: ClassWriter, name: str) -> u16 fails { ParseError } {
+    let n_idx: u16 = w.add_utf8(name)?
+    w.push_cp(.Module(n_idx))?
+}
+
+/// Add a `CONSTANT_Package` entry.
+pub fn ClassWriter.add_package(mut w: ClassWriter, name: str) -> u16 fails { ParseError } {
+    let n_idx: u16 = w.add_utf8(name)?
+    w.push_cp(.Package(n_idx))?
+}
+
+/// Set class header (`access_flags`, `this_class`, optional `super_class` — pass `""` for none).
+pub fn ClassWriter.set_header(
+    mut w: ClassWriter,
+    access_flags: u16,
+    this_class_name: str,
+    super_class_name: str,
+) fails { ParseError } {
+    w.access_flags = access_flags
+    w.this_class = w.add_class(this_class_name)?
+    w.super_class = if super_class_name.is_empty() { 0u16 } else { w.add_class(super_class_name)? }
+}
+
+/// Append an implemented interface binary name.
+pub fn ClassWriter.add_interface(mut w: ClassWriter, name: str) fails { ParseError } {
+    let idx: u16 = w.add_class(name)?
+    w.interfaces.push(idx)
+}
+
+/// Append a field with optional raw attributes.
+pub fn ClassWriter.add_field(
+    mut w: ClassWriter,
+    access_flags: u16,
+    name: str,
+    descriptor: str,
+    move attributes: Vec<RawAttribute>,
+) fails { ParseError } {
+    let name_index: u16 = w.add_utf8(name)?
+    let descriptor_index: u16 = w.add_utf8(descriptor)?
+    w.fields.push(WriterField { access_flags, name_index, descriptor_index, attributes })
+}
+
+/// Append a method with optional raw attributes.
+pub fn ClassWriter.add_method(
+    mut w: ClassWriter,
+    access_flags: u16,
+    name: str,
+    descriptor: str,
+    move attributes: Vec<RawAttribute>,
+) fails { ParseError } {
+    let name_index: u16 = w.add_utf8(name)?
+    let descriptor_index: u16 = w.add_utf8(descriptor)?
+    w.methods.push(WriterMethod { access_flags, name_index, descriptor_index, attributes })
+}
+
+/// Append a `SourceFile` class attribute.
+pub fn ClassWriter.add_source_file(mut w: ClassWriter, filename: str) fails { ParseError } {
+    let attr_name: u16 = w.add_utf8("SourceFile")?
+    let file_idx: u16 = w.add_utf8(filename)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    b.push_u16_be(file_idx)
+    w.attributes.push(RawAttribute { name_index: attr_name, payload: std.bytes.Bytes.into_vec(move b) })
+}
+
+/// Build a `ConstantValue` attribute payload.
+pub fn ClassWriter.make_constant_value(mut w: ClassWriter, cp_index: u16) -> RawAttribute fails { ParseError } {
+    let name_index: u16 = w.add_utf8("ConstantValue")?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    b.push_u16_be(cp_index)
+    RawAttribute { name_index, payload: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// Build a `Signature` attribute payload.
+pub fn ClassWriter.make_signature(mut w: ClassWriter, signature: str) -> RawAttribute fails { ParseError } {
+    let name_index: u16 = w.add_utf8("Signature")?
+    let sig_idx: u16 = w.add_utf8(signature)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    b.push_u16_be(sig_idx)
+    RawAttribute { name_index, payload: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// Build a `LineNumberTable` attribute payload.
+pub fn ClassWriter.make_line_number_table(mut w: ClassWriter, entries: [LineNumberEntry]) -> RawAttribute fails { ParseError } {
+    let name_index: u16 = w.add_utf8("LineNumberTable")?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + entries.len() * 4u64)
+    b.push_u16_be(entries.len().to_u16())
+    for e in entries {
+        b.push_u16_be(e.start_pc)
+        b.push_u16_be(e.line_number)
+    }
+    RawAttribute { name_index, payload: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// Build a `Code` attribute payload.
+pub fn ClassWriter.make_code(
+    mut w: ClassWriter,
+    max_stack: u16,
+    max_locals: u16,
+    code_bytes: [u8],
+    exceptions: [ExceptionHandler],
+    sub_attributes: Vec<RawAttribute>,
+) -> RawAttribute fails { ParseError } {
+    let name_index: u16 = w.add_utf8("Code")?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + code_bytes.len() + exceptions.len() * 8u64)
+    b.push_u16_be(max_stack)
+    b.push_u16_be(max_locals)
+    b.push_u32_be(code_bytes.len().to_u32())
+    b.push_bytes(code_bytes)
+    b.push_u16_be(exceptions.len().to_u16())
+    for ex in exceptions {
+        b.push_u16_be(ex.start_pc)
+        b.push_u16_be(ex.end_pc)
+        b.push_u16_be(ex.handler_pc)
+        b.push_u16_be(ex.catch_type_index)
+    }
+    write_raw_attributes(mut b, sub_attributes)
+    RawAttribute { name_index, payload: std.bytes.Bytes.into_vec(move b) }
+}
+
+priv fn write_raw_attributes(mut out: std.bytes.Bytes, attrs: Vec<RawAttribute>) {
+    out.push_u16_be(attrs.len().to_u16())
+    for a in attrs {
+        out.push_u16_be(a.name_index)
+        out.push_u32_be(a.payload.len().to_u32())
+        out.push_bytes(a.payload.view_of())
+    }
+}
+
+/// Serialize the `ClassWriter` into a complete, JVMS-valid `.class` byte vector.
+pub fn ClassWriter.to_bytes(w: ClassWriter) -> Vec<u8> fails { ParseError } {
+    if w.this_class == 0u16 || w.cp.len() > 65535u64 {
+        fail .InvalidWriterState
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_u32_be(CLASS_MAGIC)
+    out.push_u16_be(w.minor_version)
+    out.push_u16_be(w.major_version)
+    out.push_u16_be(w.cp.len().to_u16())
+
+    let i: u64 = 1u64
+    let n_cp: u64 = w.cp.len()
+    while i < n_cp {
+        match w.cp[i] {
+            .Zero | .Unused => (),
+            .Utf8(s) => {
+                out.push_byte(CP_TAG_UTF8)
+                let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+                push_mutf8(mut enc, s)
+                if enc.len() > 65535u64 {
+                    fail .InvalidWriterState
+                }
+                out.push_u16_be(enc.len().to_u16())
+                out.push_bytes(enc.view_of())
+            },
+            .Utf8Raw(raw) => {
+                out.push_byte(CP_TAG_UTF8)
+                if raw.len() > 65535u64 {
+                    fail .InvalidWriterState
+                }
+                out.push_u16_be(raw.len().to_u16())
+                out.push_bytes(raw.view_of())
+            },
+            .Integer(v) => {
+                out.push_byte(CP_TAG_INTEGER)
+                out.push_u32_be(v.to_u32())
+            },
+            .Float(v) => {
+                out.push_byte(CP_TAG_FLOAT)
+                out.push_u32_be(v.to_bits())
+            },
+            .Long(v) => {
+                out.push_byte(CP_TAG_LONG)
+                out.push_u64_be(v.to_u64())
+            },
+            .Double(v) => {
+                out.push_byte(CP_TAG_DOUBLE)
+                out.push_u64_be(v.to_bits())
+            },
+            .Class(name_idx) => {
+                out.push_byte(CP_TAG_CLASS)
+                out.push_u16_be(name_idx)
+            },
+            .String(s_idx) => {
+                out.push_byte(CP_TAG_STRING)
+                out.push_u16_be(s_idx)
+            },
+            .Fieldref { class_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_FIELDREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .Methodref { class_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_METHODREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .InterfaceMethodref { class_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_INTERFACE_METHODREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .NameAndType { name_index, descriptor_index } => {
+                out.push_byte(CP_TAG_NAME_AND_TYPE)
+                out.push_u16_be(name_index)
+                out.push_u16_be(descriptor_index)
+            },
+            .MethodHandle { reference_kind, reference_index } => {
+                out.push_byte(CP_TAG_METHOD_HANDLE)
+                out.push_byte(reference_kind.to_u8())
+                out.push_u16_be(reference_index)
+            },
+            .MethodType(d_idx) => {
+                out.push_byte(CP_TAG_METHOD_TYPE)
+                out.push_u16_be(d_idx)
+            },
+            .Dynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_DYNAMIC)
+                out.push_u16_be(bootstrap_method_attr_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_INVOKE_DYNAMIC)
+                out.push_u16_be(bootstrap_method_attr_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .Module(n_idx) => {
+                out.push_byte(CP_TAG_MODULE)
+                out.push_u16_be(n_idx)
+            },
+            .Package(n_idx) => {
+                out.push_byte(CP_TAG_PACKAGE)
+                out.push_u16_be(n_idx)
+            },
+        }
+        i = i + 1u64
+    }
+
+    out.push_u16_be(w.access_flags)
+    out.push_u16_be(w.this_class)
+    out.push_u16_be(w.super_class)
+
+    out.push_u16_be(w.interfaces.len().to_u16())
+    for iface in w.interfaces {
+        out.push_u16_be(iface)
+    }
+
+    out.push_u16_be(w.fields.len().to_u16())
+    for f in w.fields {
+        out.push_u16_be(f.access_flags)
+        out.push_u16_be(f.name_index)
+        out.push_u16_be(f.descriptor_index)
+        write_raw_attributes(mut out, f.attributes)
+    }
+
+    out.push_u16_be(w.methods.len().to_u16())
+    for m in w.methods {
+        out.push_u16_be(m.access_flags)
+        out.push_u16_be(m.name_index)
+        out.push_u16_be(m.descriptor_index)
+        write_raw_attributes(mut out, m.attributes)
+    }
+
+    write_raw_attributes(mut out, w.attributes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Full round-trip serializer from parsed `ClassFile` -> `.class` bytes ---
+
+priv fn encode_verification_type(mut out: std.bytes.Bytes, vt: VerificationType) {
+    match vt {
+        .Top => out.push_byte(0u8),
+        .Integer => out.push_byte(1u8),
+        .Float => out.push_byte(2u8),
+        .Double => out.push_byte(3u8),
+        .Long => out.push_byte(4u8),
+        .Null => out.push_byte(5u8),
+        .UninitializedThis => out.push_byte(6u8),
+        .Object { class_index } => {
+            out.push_byte(7u8)
+            out.push_u16_be(class_index)
+        },
+        .Uninitialized { offset } => {
+            out.push_byte(8u8)
+            out.push_u16_be(offset)
+        },
+    }
+}
+
+priv fn encode_element_value(mut out: std.bytes.Bytes, ev: ElementValue) {
+    match ev {
+        .Byte(idx) => { out.push_byte(0x42u8); out.push_u16_be(idx) },
+        .Char(idx) => { out.push_byte(0x43u8); out.push_u16_be(idx) },
+        .Double(idx) => { out.push_byte(0x44u8); out.push_u16_be(idx) },
+        .Float(idx) => { out.push_byte(0x46u8); out.push_u16_be(idx) },
+        .Int(idx) => { out.push_byte(0x49u8); out.push_u16_be(idx) },
+        .Long(idx) => { out.push_byte(0x4Au8); out.push_u16_be(idx) },
+        .Short(idx) => { out.push_byte(0x53u8); out.push_u16_be(idx) },
+        .Boolean(idx) => { out.push_byte(0x5Au8); out.push_u16_be(idx) },
+        .String(idx) => { out.push_byte(0x73u8); out.push_u16_be(idx) },
+        .Enum { type_name_index, const_name_index } => {
+            out.push_byte(0x65u8)
+            out.push_u16_be(type_name_index)
+            out.push_u16_be(const_name_index)
+        },
+        .Class(idx) => { out.push_byte(0x63u8); out.push_u16_be(idx) },
+        .AnnotationValue(ann) => {
+            out.push_byte(0x40u8)
+            encode_annotation(mut out, ann.view())
+        },
+        .ArrayValue(vals) => {
+            out.push_byte(0x5Bu8)
+            out.push_u16_be(vals.len().to_u16())
+            for v in vals {
+                encode_element_value(mut out, v)
+            }
+        },
+    }
+}
+
+priv fn encode_annotation(mut out: std.bytes.Bytes, ann: Annotation) {
+    out.push_u16_be(ann.type_index)
+    out.push_u16_be(ann.elements.len().to_u16())
+    for el in ann.elements {
+        out.push_u16_be(el.name_index)
+        encode_element_value(mut out, el.value)
+    }
+}
+
+priv fn encode_type_annotations(mut out: std.bytes.Bytes, list: Vec<TypeAnnotation>) {
+    out.push_u16_be(list.len().to_u16())
+    for ta in list {
+        match ta.target {
+            .TypeParameter { target_type, index } => {
+                out.push_byte(target_type)
+                out.push_byte(index)
+            },
+            .Supertype { index } => {
+                out.push_byte(0x10u8)
+                out.push_u16_be(index)
+            },
+            .TypeParameterBound { target_type, type_parameter_index, bound_index } => {
+                out.push_byte(target_type)
+                out.push_byte(type_parameter_index)
+                out.push_byte(bound_index)
+            },
+            .Empty { target_type } => {
+                out.push_byte(target_type)
+            },
+            .FormalParameter { index } => {
+                out.push_byte(0x16u8)
+                out.push_byte(index)
+            },
+            .Throws { index } => {
+                out.push_byte(0x17u8)
+                out.push_u16_be(index)
+            },
+            .LocalVar { target_type, entries } => {
+                out.push_byte(target_type)
+                out.push_u16_be(entries.len().to_u16())
+                for e in entries {
+                    out.push_u16_be(e.start_pc)
+                    out.push_u16_be(e.length)
+                    out.push_u16_be(e.index)
+                }
+            },
+            .Catch { exception_table_index } => {
+                out.push_byte(0x42u8)
+                out.push_u16_be(exception_table_index)
+            },
+            .Offset { target_type, offset } => {
+                out.push_byte(target_type)
+                out.push_u16_be(offset)
+            },
+            .TypeArgument { target_type, offset, type_argument_index } => {
+                out.push_byte(target_type)
+                out.push_u16_be(offset)
+                out.push_byte(type_argument_index)
+            },
+        }
+        out.push_byte(ta.target_path.len().to_u8())
+        for step in ta.target_path {
+            let k: u8 = match step.kind {
+                .DeeperArray => 0u8,
+                .DeeperNested => 1u8,
+                .WildcardTypeArgument => 2u8,
+                .TypeArgument => 3u8,
+            }
+            out.push_byte(k)
+            out.push_byte(step.argument_index)
+        }
+        encode_annotation(mut out, ta.annotation)
+    }
+}
+
+priv fn encode_attribute(mut out: std.bytes.Bytes, attr: Attribute, raw_file: [u8]) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    match attr.data {
+        .ConstantValue(idx) => payload.push_u16_be(idx),
+        .Code(c) => {
+            payload.push_u16_be(c.max_stack)
+            payload.push_u16_be(c.max_locals)
+            let code_b: [u8] = raw_file[c.code.start..c.code.end()]
+            payload.push_u32_be(code_b.len().to_u32())
+            payload.push_bytes(code_b)
+            payload.push_u16_be(c.exception_table.len().to_u16())
+            for ex in c.exception_table {
+                payload.push_u16_be(ex.start_pc)
+                payload.push_u16_be(ex.end_pc)
+                payload.push_u16_be(ex.handler_pc)
+                payload.push_u16_be(ex.catch_type_index)
+            }
+            encode_attributes(mut payload, c.attributes, raw_file)
+        },
+        .StackMapTable(frames) => {
+            payload.push_u16_be(frames.len().to_u16())
+            for fr in frames {
+                match fr {
+                    .Same { offset_delta } => {
+                        payload.push_byte(offset_delta.to_u8())
+                    },
+                    .SameLocals1StackItem { offset_delta, stack } => {
+                        payload.push_byte((64u16 + offset_delta).to_u8())
+                        encode_verification_type(mut payload, stack)
+                    },
+                    .SameLocals1StackItemExtended { offset_delta, stack } => {
+                        payload.push_byte(247u8)
+                        payload.push_u16_be(offset_delta)
+                        encode_verification_type(mut payload, stack)
+                    },
+                    .Chop { offset_delta, chop_count } => {
+                        payload.push_byte(251u8 - chop_count)
+                        payload.push_u16_be(offset_delta)
+                    },
+                    .SameExtended { offset_delta } => {
+                        payload.push_byte(251u8)
+                        payload.push_u16_be(offset_delta)
+                    },
+                    .Append { offset_delta, locals } => {
+                        payload.push_byte((251u64 + locals.len()).to_u8())
+                        payload.push_u16_be(offset_delta)
+                        for lv in locals {
+                            encode_verification_type(mut payload, lv)
+                        }
+                    },
+                    .Full { offset_delta, locals, stack } => {
+                        payload.push_byte(255u8)
+                        payload.push_u16_be(offset_delta)
+                        payload.push_u16_be(locals.len().to_u16())
+                        for lv in locals {
+                            encode_verification_type(mut payload, lv)
+                        }
+                        payload.push_u16_be(stack.len().to_u16())
+                        for sv in stack {
+                            encode_verification_type(mut payload, sv)
+                        }
+                    },
+                }
+            }
+        },
+        .Exceptions(list) | .ModulePackages(list) | .NestMembers(list) | .PermittedSubclasses(list) => {
+            payload.push_u16_be(list.len().to_u16())
+            for idx in list {
+                payload.push_u16_be(idx)
+            }
+        },
+        .InnerClasses(list) => {
+            payload.push_u16_be(list.len().to_u16())
+            for ic in list {
+                payload.push_u16_be(ic.inner_class_index)
+                payload.push_u16_be(ic.outer_class_index)
+                payload.push_u16_be(ic.inner_name_index)
+                payload.push_u16_be(ic.access_flags.bits)
+            }
+        },
+        .EnclosingMethod { class_index, method_index } => {
+            payload.push_u16_be(class_index)
+            payload.push_u16_be(method_index)
+        },
+        .Synthetic | .Deprecated => (),
+        .Signature(idx) | .SourceFile(idx) | .ModuleMainClass(idx) | .NestHost(idx) => {
+            payload.push_u16_be(idx)
+        },
+        .SourceDebugExtension(rng) => {
+            payload.push_bytes(raw_file[rng.start..rng.end()])
+        },
+        .LineNumberTable(list) => {
+            payload.push_u16_be(list.len().to_u16())
+            for e in list {
+                payload.push_u16_be(e.start_pc)
+                payload.push_u16_be(e.line_number)
+            }
+        },
+        .LocalVariableTable(list) => {
+            payload.push_u16_be(list.len().to_u16())
+            for e in list {
+                payload.push_u16_be(e.start_pc)
+                payload.push_u16_be(e.length)
+                payload.push_u16_be(e.name_index)
+                payload.push_u16_be(e.descriptor_index)
+                payload.push_u16_be(e.index)
+            }
+        },
+        .LocalVariableTypeTable(list) => {
+            payload.push_u16_be(list.len().to_u16())
+            for e in list {
+                payload.push_u16_be(e.start_pc)
+                payload.push_u16_be(e.length)
+                payload.push_u16_be(e.name_index)
+                payload.push_u16_be(e.signature_index)
+                payload.push_u16_be(e.index)
+            }
+        },
+        .RuntimeVisibleAnnotations(list) | .RuntimeInvisibleAnnotations(list) => {
+            payload.push_u16_be(list.len().to_u16())
+            for ann in list {
+                encode_annotation(mut payload, ann)
+            }
+        },
+        .RuntimeVisibleParameterAnnotations(list) | .RuntimeInvisibleParameterAnnotations(list) => {
+            payload.push_byte(list.len().to_u8())
+            for p in list {
+                payload.push_u16_be(p.annotations.len().to_u16())
+                for ann in p.annotations {
+                    encode_annotation(mut payload, ann)
+                }
+            }
+        },
+        .RuntimeVisibleTypeAnnotations(list) | .RuntimeInvisibleTypeAnnotations(list) => {
+            encode_type_annotations(mut payload, list)
+        },
+        .AnnotationDefault(ev) => encode_element_value(mut payload, ev),
+        .BootstrapMethods(list) => {
+            payload.push_u16_be(list.len().to_u16())
+            for bsm in list {
+                payload.push_u16_be(bsm.method_ref)
+                payload.push_u16_be(bsm.arguments.len().to_u16())
+                for arg in bsm.arguments {
+                    payload.push_u16_be(arg)
+                }
+            }
+        },
+        .MethodParameters(list) => {
+            payload.push_byte(list.len().to_u8())
+            for mp in list {
+                payload.push_u16_be(mp.name_index)
+                payload.push_u16_be(mp.access_flags.bits)
+            }
+        },
+        .Module(m) => {
+            payload.push_u16_be(m.name_index)
+            payload.push_u16_be(m.access_flags.bits)
+            payload.push_u16_be(m.version_index)
+            payload.push_u16_be(m.module_requires.len().to_u16())
+            for req in m.module_requires {
+                payload.push_u16_be(req.module_index)
+                payload.push_u16_be(req.flags.bits)
+                payload.push_u16_be(req.version_index)
+            }
+            payload.push_u16_be(m.exports.len().to_u16())
+            for exp in m.exports {
+                payload.push_u16_be(exp.package_index)
+                payload.push_u16_be(exp.flags.bits)
+                payload.push_u16_be(exp.exports_to.len().to_u16())
+                for to in exp.exports_to {
+                    payload.push_u16_be(to)
+                }
+            }
+            payload.push_u16_be(m.opens.len().to_u16())
+            for op in m.opens {
+                payload.push_u16_be(op.package_index)
+                payload.push_u16_be(op.flags.bits)
+                payload.push_u16_be(op.opens_to.len().to_u16())
+                for to in op.opens_to {
+                    payload.push_u16_be(to)
+                }
+            }
+            payload.push_u16_be(m.uses.len().to_u16())
+            for u in m.uses {
+                payload.push_u16_be(u)
+            }
+            payload.push_u16_be(m.provides.len().to_u16())
+            for pr in m.provides {
+                payload.push_u16_be(pr.service_class_index)
+                payload.push_u16_be(pr.with_class_indices.len().to_u16())
+                for w_idx in pr.with_class_indices {
+                    payload.push_u16_be(w_idx)
+                }
+            }
+        },
+        .Record(comps) => {
+            payload.push_u16_be(comps.len().to_u16())
+            for rc in comps {
+                payload.push_u16_be(rc.name_index)
+                payload.push_u16_be(rc.descriptor_index)
+                encode_attributes(mut payload, rc.attributes, raw_file)
+            }
+        },
+        .Unknown { data: rng, .. } => {
+            payload.push_bytes(raw_file[rng.start..rng.end()])
+        },
+    }
+    out.push_u16_be(attr.name_index)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+}
+
+priv fn encode_attributes(mut out: std.bytes.Bytes, attrs: Vec<Attribute>, raw_file: [u8]) {
+    out.push_u16_be(attrs.len().to_u16())
+    for a in attrs {
+        encode_attribute(mut out, a, raw_file)
+    }
+}
+
+/// Round-trip serialize a parsed `ClassFile` (referencing `raw_file` for zero-copy ranges)
+/// back into a complete JVMS `.class` byte vector.
+pub fn write_class(cf: ClassFile, raw_file: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_file.len())
+    out.push_u32_be(CLASS_MAGIC)
+    out.push_u16_be(cf.minor_version)
+    out.push_u16_be(cf.major_version)
+    out.push_u16_be(cf.constant_pool.entries.len().to_u16())
+
+    let i: u64 = 1u64
+    let n_cp: u64 = cf.constant_pool.entries.len()
+    while i < n_cp {
+        match cf.constant_pool.entries[i] {
+            .Zero | .Unused => (),
+            .Utf8 { raw, .. } | .Utf8Bytes { raw } => {
+                let slice: [u8] = raw_file[raw.start..raw.end()]
+                out.push_byte(CP_TAG_UTF8)
+                out.push_u16_be(slice.len().to_u16())
+                out.push_bytes(slice)
+            },
+            .Integer(v) => {
+                out.push_byte(CP_TAG_INTEGER)
+                out.push_u32_be(v.to_u32())
+            },
+            .Float(v) => {
+                out.push_byte(CP_TAG_FLOAT)
+                out.push_u32_be(v.to_bits())
+            },
+            .Long(v) => {
+                out.push_byte(CP_TAG_LONG)
+                out.push_u64_be(v.to_u64())
+            },
+            .Double(v) => {
+                out.push_byte(CP_TAG_DOUBLE)
+                out.push_u64_be(v.to_bits())
+            },
+            .Class { name_index } => {
+                out.push_byte(CP_TAG_CLASS)
+                out.push_u16_be(name_index)
+            },
+            .String { string_index } => {
+                out.push_byte(CP_TAG_STRING)
+                out.push_u16_be(string_index)
+            },
+            .Fieldref { class_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_FIELDREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .Methodref { class_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_METHODREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .InterfaceMethodref { class_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_INTERFACE_METHODREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .NameAndType { name_index, descriptor_index } => {
+                out.push_byte(CP_TAG_NAME_AND_TYPE)
+                out.push_u16_be(name_index)
+                out.push_u16_be(descriptor_index)
+            },
+            .MethodHandle { reference_kind, reference_index } => {
+                out.push_byte(CP_TAG_METHOD_HANDLE)
+                out.push_byte(reference_kind.to_u8())
+                out.push_u16_be(reference_index)
+            },
+            .MethodType { descriptor_index } => {
+                out.push_byte(CP_TAG_METHOD_TYPE)
+                out.push_u16_be(descriptor_index)
+            },
+            .Dynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_DYNAMIC)
+                out.push_u16_be(bootstrap_method_attr_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                out.push_byte(CP_TAG_INVOKE_DYNAMIC)
+                out.push_u16_be(bootstrap_method_attr_index)
+                out.push_u16_be(name_and_type_index)
+            },
+            .Module { name_index } => {
+                out.push_byte(CP_TAG_MODULE)
+                out.push_u16_be(name_index)
+            },
+            .Package { name_index } => {
+                out.push_byte(CP_TAG_PACKAGE)
+                out.push_u16_be(name_index)
+            },
+        }
+        i = i + 1u64
+    }
+
+    out.push_u16_be(cf.access_flags.bits)
+    out.push_u16_be(cf.this_class)
+    out.push_u16_be(cf.super_class)
+
+    out.push_u16_be(cf.interfaces.len().to_u16())
+    for iface in cf.interfaces {
+        out.push_u16_be(iface)
+    }
+
+    out.push_u16_be(cf.fields.len().to_u16())
+    for f in cf.fields {
+        out.push_u16_be(f.access_flags.bits)
+        out.push_u16_be(f.name_index)
+        out.push_u16_be(f.descriptor_index)
+        encode_attributes(mut out, f.attributes, raw_file)
+    }
+
+    out.push_u16_be(cf.methods.len().to_u16())
+    for m in cf.methods {
+        out.push_u16_be(m.access_flags.bits)
+        out.push_u16_be(m.name_index)
+        out.push_u16_be(m.descriptor_index)
+        encode_attributes(mut out, m.attributes, raw_file)
+    }
+
+    encode_attributes(mut out, cf.attributes, raw_file)
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,728 @@
+/// Complete JVM Constant Pool parser and validator covering all 17 JVMS tags (Java 1.1..Java 25),
+/// including 2-slot `Long`/`Double` entries, Modified UTF-8 zero-copy fast path, strict reference
+/// type checks, and cycle rejection.
+namespace java_classfile
+
+/// Sentinel `decoded_idx` indicating the raw `ByteRange` is already valid UTF-8 in the input slice.
+pub const CP_UTF8_DIRECT: u32 = 0xFFFF_FFFFu32
+
+/// JVMS §4.4.8 `CONSTANT_MethodHandle` reference kind (`1..=9`).
+@derive(Copy, Eq, Show)
+pub enum ReferenceKind {
+    GetField,
+    GetStatic,
+    PutField,
+    PutStatic,
+    InvokeVirtual,
+    InvokeStatic,
+    InvokeSpecial,
+    NewInvokeSpecial,
+    InvokeInterface,
+}
+
+/// Decode a `reference_kind` tag byte (`1..=9`).
+pub fn ReferenceKind.from_u8(kind: u8, cp_index: u16) -> ReferenceKind fails { ParseError } {
+    match kind {
+        1u8 => .GetField,
+        2u8 => .GetStatic,
+        3u8 => .PutField,
+        4u8 => .PutStatic,
+        5u8 => .InvokeVirtual,
+        6u8 => .InvokeStatic,
+        7u8 => .InvokeSpecial,
+        8u8 => .NewInvokeSpecial,
+        9u8 => .InvokeInterface,
+        _ => fail .InvalidReferenceKind { kind, cp_index },
+    }
+}
+
+/// Encode a `ReferenceKind` back to its JVMS byte (`1..=9`).
+pub fn ReferenceKind.to_u8(k: ReferenceKind) -> u8 {
+    match k {
+        .GetField => 1u8,
+        .GetStatic => 2u8,
+        .PutField => 3u8,
+        .PutStatic => 4u8,
+        .InvokeVirtual => 5u8,
+        .InvokeStatic => 6u8,
+        .InvokeSpecial => 7u8,
+        .NewInvokeSpecial => 8u8,
+        .InvokeInterface => 9u8,
+    }
+}
+
+/// Compact `@derive(Copy)` representation of a single Constant Pool slot (`0..constant_pool_count`).
+@derive(Copy, Eq, Show)
+pub enum ConstantEntry {
+    /// Slot 0 (always unused per JVMS §4.1).
+    Zero,
+    /// Trailing phantom slot immediately following `Long` or `Double` (JVMS §4.4.5).
+    Unused,
+    /// `CONSTANT_Utf8` (tag 1): valid Modified UTF-8. If `decoded_idx == CP_UTF8_DIRECT`,
+    /// `raw.slice(file)` is directly valid UTF-8 with zero heap allocation; otherwise
+    /// `pool.decoded_utf8[decoded_idx]` holds the transcoded UTF-8 string.
+    Utf8 { raw: ByteRange, decoded_idx: u32 },
+    /// `CONSTANT_Utf8` (tag 1) containing non-UTF-8 bytes (e.g. unpaired UTF-16 surrogates);
+    /// permitted only as the payload of a `CONSTANT_String` literal (matching JVMS / `cafebabe`).
+    Utf8Bytes { raw: ByteRange },
+    /// `CONSTANT_Integer` (tag 3).
+    Integer(i32),
+    /// `CONSTANT_Float` (tag 4, stored as IEEE 754 `f32`).
+    Float(f32),
+    /// `CONSTANT_Long` (tag 5, occupies 2 slots).
+    Long(i64),
+    /// `CONSTANT_Double` (tag 6, stored as IEEE 754 `f64`, occupies 2 slots).
+    Double(f64),
+    /// `CONSTANT_Class` (tag 7).
+    Class { name_index: u16 },
+    /// `CONSTANT_String` (tag 8).
+    String { string_index: u16 },
+    /// `CONSTANT_Fieldref` (tag 9).
+    Fieldref { class_index: u16, name_and_type_index: u16 },
+    /// `CONSTANT_Methodref` (tag 10).
+    Methodref { class_index: u16, name_and_type_index: u16 },
+    /// `CONSTANT_InterfaceMethodref` (tag 11).
+    InterfaceMethodref { class_index: u16, name_and_type_index: u16 },
+    /// `CONSTANT_NameAndType` (tag 12).
+    NameAndType { name_index: u16, descriptor_index: u16 },
+    /// `CONSTANT_MethodHandle` (tag 15).
+    MethodHandle { reference_kind: ReferenceKind, reference_index: u16 },
+    /// `CONSTANT_MethodType` (tag 16).
+    MethodType { descriptor_index: u16 },
+    /// `CONSTANT_Dynamic` (tag 17).
+    Dynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 },
+    /// `CONSTANT_InvokeDynamic` (tag 18).
+    InvokeDynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 },
+    /// `CONSTANT_Module` (tag 19).
+    Module { name_index: u16 },
+    /// `CONSTANT_Package` (tag 20).
+    Package { name_index: u16 },
+}
+
+/// Numeric JVMS tag byte for a `ConstantEntry` (`0` for `Zero`, `255` for `Unused`).
+pub fn ConstantEntry.tag(e: ConstantEntry) -> u8 {
+    match e {
+        .Zero => 0u8,
+        .Unused => 255u8,
+        .Utf8 { .. } | .Utf8Bytes { .. } => CP_TAG_UTF8,
+        .Integer(_) => CP_TAG_INTEGER,
+        .Float(_) => CP_TAG_FLOAT,
+        .Long(_) => CP_TAG_LONG,
+        .Double(_) => CP_TAG_DOUBLE,
+        .Class { .. } => CP_TAG_CLASS,
+        .String { .. } => CP_TAG_STRING,
+        .Fieldref { .. } => CP_TAG_FIELDREF,
+        .Methodref { .. } => CP_TAG_METHODREF,
+        .InterfaceMethodref { .. } => CP_TAG_INTERFACE_METHODREF,
+        .NameAndType { .. } => CP_TAG_NAME_AND_TYPE,
+        .MethodHandle { .. } => CP_TAG_METHOD_HANDLE,
+        .MethodType { .. } => CP_TAG_METHOD_TYPE,
+        .Dynamic { .. } => CP_TAG_DYNAMIC,
+        .InvokeDynamic { .. } => CP_TAG_INVOKE_DYNAMIC,
+        .Module { .. } => CP_TAG_MODULE,
+        .Package { .. } => CP_TAG_PACKAGE,
+    }
+}
+
+/// Flat, validated JVM Constant Pool table.
+@derive(Eq, Show)
+pub struct ConstantPool {
+    /// All constant pool entries indexed `0..constant_pool_count` (`entries[0] == .Zero`).
+    pub entries: Vec<ConstantEntry>,
+    /// Transcoded UTF-8 strings for `CONSTANT_Utf8` entries containing `0xC0 0x80` or CESU-8 surrogates.
+    pub decoded_utf8: Vec<str>,
+    /// `true` if any `Dynamic` (17) or `InvokeDynamic` (18) entry is present in the pool.
+    pub has_dynamic: bool,
+}
+
+/// Total number of slots in the constant pool (including slot 0 and 2nd slots of Long/Double).
+@inline(always)
+pub fn ConstantPool.len(cp: ConstantPool) -> u64 {
+    cp.entries.len()
+}
+
+/// Fetch entry at `index` (validates `index < cp.entries.len()`).
+@inline(always)
+pub fn ConstantPool.get(cp: ConstantPool, index: u16) -> ConstantEntry fails { ParseError } {
+    let idx: u64 = index.to_u64()
+    if idx >= cp.entries.len() {
+        fail .InvalidConstantIndex { index, pool_len: cp.entries.len().to_u16() }
+    }
+    cp.entries[idx]
+}
+
+/// Zero-copy UTF-8 byte view for a validated `CONSTANT_Utf8` entry at `index`.
+@inline(always)
+pub fn ConstantPool.utf8_bytes(cp: ConstantPool, index: u16, raw_file: [u8]) -> [u8] fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Utf8 { raw, decoded_idx } => {
+            if decoded_idx == CP_UTF8_DIRECT {
+                raw_file[raw.start..raw.end()]
+            } else {
+                let s: [u8] = cp.decoded_utf8[decoded_idx.to_u64()]
+                s
+            }
+        },
+        .Utf8Bytes { .. } => fail .InvalidUtf8Entry { index },
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_UTF8, got_tag: e.tag() },
+    }
+}
+
+/// Owned UTF-8 `str` for a validated `CONSTANT_Utf8` entry at `index`.
+pub fn ConstantPool.utf8_str(cp: ConstantPool, index: u16, raw_file: [u8]) -> str fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Utf8 { raw, decoded_idx } => {
+            if decoded_idx == CP_UTF8_DIRECT {
+                try { std.bytes.to_str(raw_file[raw.start..raw.end()])? } catch {
+                    std.Malformed { at } => fail .InvalidModifiedUtf8 { at: raw.start + at },
+                }
+            } else {
+                cp.decoded_utf8[decoded_idx.to_u64()].clone()
+            }
+        },
+        .Utf8Bytes { .. } => fail .InvalidUtf8Entry { index },
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_UTF8, got_tag: e.tag() },
+    }
+}
+
+/// Optional `CONSTANT_Utf8` lookup (`index == 0` -> `.None`).
+pub fn ConstantPool.utf8_str_opt(cp: ConstantPool, index: u16, raw_file: [u8]) -> Option<str> fails { ParseError } {
+    if index == 0u16 {
+        return .None
+    }
+    .Some(cp.utf8_str(index, raw_file)?)
+}
+
+/// Zero-copy binary class name bytes for a `CONSTANT_Class` entry at `index`.
+@inline(always)
+pub fn ConstantPool.class_name_bytes(cp: ConstantPool, index: u16, raw_file: [u8]) -> [u8] fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Class { name_index } => cp.utf8_bytes(name_index, raw_file)?,
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_CLASS, got_tag: e.tag() },
+    }
+}
+
+/// Owned binary class name `str` for a `CONSTANT_Class` entry at `index`.
+pub fn ConstantPool.class_name(cp: ConstantPool, index: u16, raw_file: [u8]) -> str fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Class { name_index } => cp.utf8_str(name_index, raw_file)?,
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_CLASS, got_tag: e.tag() },
+    }
+}
+
+/// Optional binary class name (`index == 0` -> `.None`).
+pub fn ConstantPool.class_name_opt(cp: ConstantPool, index: u16, raw_file: [u8]) -> Option<str> fails { ParseError } {
+    if index == 0u16 {
+        return .None
+    }
+    .Some(cp.class_name(index, raw_file)?)
+}
+
+/// Owned module name `str` for a `CONSTANT_Module` entry at `index`.
+pub fn ConstantPool.module_name(cp: ConstantPool, index: u16, raw_file: [u8]) -> str fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Module { name_index } => cp.utf8_str(name_index, raw_file)?,
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_MODULE, got_tag: e.tag() },
+    }
+}
+
+/// Owned package name `str` for a `CONSTANT_Package` entry at `index`.
+pub fn ConstantPool.package_name(cp: ConstantPool, index: u16, raw_file: [u8]) -> str fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Package { name_index } => cp.utf8_str(name_index, raw_file)?,
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_PACKAGE, got_tag: e.tag() },
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Utf8` (valid UTF-8, not `Utf8Bytes`).
+@inline(always)
+pub fn ConstantPool.expect_utf8(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Utf8 { .. } => (),
+        .Utf8Bytes { .. } => fail .InvalidUtf8Entry { index },
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_UTF8, got_tag: e.tag() },
+    }
+}
+
+/// Validate that `index` is `0` or points to a valid `CONSTANT_Utf8`.
+@inline(always)
+pub fn ConstantPool.expect_utf8_opt(cp: ConstantPool, index: u16) fails { ParseError } {
+    if index != 0u16 {
+        cp.expect_utf8(index)?
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Class`.
+@inline(always)
+pub fn ConstantPool.expect_class(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Class { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_CLASS, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` is `0` or points to a `CONSTANT_Class`.
+@inline(always)
+pub fn ConstantPool.expect_class_opt(cp: ConstantPool, index: u16) fails { ParseError } {
+    if index != 0u16 {
+        cp.expect_class(index)?
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Module`.
+@inline(always)
+pub fn ConstantPool.expect_module(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Module { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_MODULE, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Package`.
+@inline(always)
+pub fn ConstantPool.expect_package(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Package { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_PACKAGE, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_NameAndType` (or is `0`).
+@inline(always)
+pub fn ConstantPool.expect_name_and_type_opt(cp: ConstantPool, index: u16) fails { ParseError } {
+    if index == 0u16 {
+        return
+    }
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .NameAndType { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_NAME_AND_TYPE, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_MethodHandle`.
+@inline(always)
+pub fn ConstantPool.expect_method_handle(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .MethodHandle { .. }) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_METHOD_HANDLE, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` points to a `ConstantValue`-compatible literal (`Integer|Float|Long|Double|String`).
+@inline(always)
+pub fn ConstantPool.expect_literal_constant(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Integer(_) | .Float(_) | .Long(_) | .Double(_) | .String { .. } => (),
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_INTEGER, got_tag: e.tag() },
+    }
+}
+
+/// Validate that `index` points to a valid `BootstrapMethods` argument entry.
+@inline(always)
+pub fn ConstantPool.expect_bootstrap_arg(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Integer(_) | .Float(_) | .Long(_) | .Double(_) | .String { .. }
+        | .Class { .. } | .MethodHandle { .. } | .MethodType { .. } => (),
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_STRING, got_tag: e.tag() },
+    }
+}
+
+/// Validate that `index` points to a loadable constant (`ldc` / `ldc_w` / `ldc2_w`).
+@inline(always)
+pub fn ConstantPool.expect_loadable(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    match e {
+        .Integer(_) | .Float(_) | .Long(_) | .Double(_) | .String { .. }
+        | .Class { .. } | .MethodHandle { .. } | .MethodType { .. } | .Dynamic { .. } => (),
+        _ => fail .InvalidConstantType { index, expected_tag: CP_TAG_STRING, got_tag: e.tag() },
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Integer`.
+@inline(always)
+pub fn ConstantPool.expect_integer(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Integer(_)) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_INTEGER, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Float`.
+@inline(always)
+pub fn ConstantPool.expect_float(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Float(_)) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_FLOAT, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Long`.
+@inline(always)
+pub fn ConstantPool.expect_long(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Long(_)) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_LONG, got_tag: e.tag() }
+    }
+}
+
+/// Validate that `index` points to a `CONSTANT_Double`.
+@inline(always)
+pub fn ConstantPool.expect_double(cp: ConstantPool, index: u16) fails { ParseError } {
+    let e: ConstantEntry = cp.get(index)?
+    if !(e is .Double(_)) {
+        fail .InvalidConstantType { index, expected_tag: CP_TAG_DOUBLE, got_tag: e.tag() }
+    }
+}
+
+priv fn check_ref_index(self_idx: u16, target: u16, pool_len: u64) fails { ParseError } {
+    if target == self_idx {
+        fail .ConstantPoolCycle { index: self_idx }
+    }
+    if target == 0u16 || target.to_u64() >= pool_len {
+        fail .InvalidConstantIndex { index: target, pool_len: pool_len.to_u16() }
+    }
+}
+
+/// Parse and strictly validate the Constant Pool section from `r` at `major_version`.
+pub fn parse_constant_pool(mut r: Reader, data: [u8], major_version: u16) -> ConstantPool fails { ParseError } {
+    let count_u16: u16 = r.read_u16(data)?
+    if count_u16 == 0u16 {
+        fail .InvalidConstantIndex { index: 0u16, pool_len: 0u16 }
+    }
+    let count: u64 = count_u16.to_u64()
+    let entries: Vec<ConstantEntry> = Vec.with_capacity(count)
+    let decoded_utf8: Vec<str> = Vec.new()
+    let has_dynamic: bool = false
+
+    entries.push(.Zero)
+    let cp_ix: u64 = 1u64
+    while cp_ix < count {
+        let tag: u8 = r.read_u8(data)?
+        let idx_u16: u16 = cp_ix.to_u16()
+        match tag {
+            1u8 => {
+                // CONSTANT_Utf8
+                let len: u64 = r.read_u16(data)?.to_u64()
+                let raw: ByteRange = r.read_range(len)?
+                let slice: [u8] = data[raw.start..raw.end()]
+                match classify_mutf8(slice) {
+                    .DirectUtf8 => {
+                        entries.push(.Utf8 { raw, decoded_idx: CP_UTF8_DIRECT })
+                    },
+                    .NeedsDecode => {
+                        let s: str = decode_mutf8_transcode(slice)?
+                        let d_idx: u32 = decoded_utf8.len().to_u32()
+                        decoded_utf8.push(move s)
+                        entries.push(.Utf8 { raw, decoded_idx: d_idx })
+                    },
+                    .Invalid { .. } => {
+                        entries.push(.Utf8Bytes { raw })
+                    },
+                }
+                cp_ix = cp_ix + 1u64
+            },
+            3u8 => {
+                let v: i32 = r.read_i32(data)?
+                entries.push(.Integer(v))
+                cp_ix = cp_ix + 1u64
+            },
+            4u8 => {
+                let bits: u32 = r.read_u32(data)?
+                entries.push(.Float(std.f32.from_bits(bits)))
+                cp_ix = cp_ix + 1u64
+            },
+            5u8 => {
+                // CONSTANT_Long takes 2 slots
+                if cp_ix + 1u64 >= count {
+                    fail .ConstantPoolOverflow { cp_index: idx_u16, count: count_u16 }
+                }
+                let v: i64 = r.read_i64(data)?
+                entries.push(.Long(v))
+                entries.push(.Unused)
+                cp_ix = cp_ix + 2u64
+            },
+            6u8 => {
+                // CONSTANT_Double takes 2 slots
+                if cp_ix + 1u64 >= count {
+                    fail .ConstantPoolOverflow { cp_index: idx_u16, count: count_u16 }
+                }
+                let bits: u64 = r.read_u64(data)?
+                entries.push(.Double(std.f64.from_bits(bits)))
+                entries.push(.Unused)
+                cp_ix = cp_ix + 2u64
+            },
+            7u8 => {
+                let name_index: u16 = r.read_u16(data)?
+                entries.push(.Class { name_index })
+                cp_ix = cp_ix + 1u64
+            },
+            8u8 => {
+                let string_index: u16 = r.read_u16(data)?
+                entries.push(.String { string_index })
+                cp_ix = cp_ix + 1u64
+            },
+            9u8 => {
+                let class_index: u16 = r.read_u16(data)?
+                let name_and_type_index: u16 = r.read_u16(data)?
+                entries.push(.Fieldref { class_index, name_and_type_index })
+                cp_ix = cp_ix + 1u64
+            },
+            10u8 => {
+                let class_index: u16 = r.read_u16(data)?
+                let name_and_type_index: u16 = r.read_u16(data)?
+                entries.push(.Methodref { class_index, name_and_type_index })
+                cp_ix = cp_ix + 1u64
+            },
+            11u8 => {
+                let class_index: u16 = r.read_u16(data)?
+                let name_and_type_index: u16 = r.read_u16(data)?
+                entries.push(.InterfaceMethodref { class_index, name_and_type_index })
+                cp_ix = cp_ix + 1u64
+            },
+            12u8 => {
+                let name_index: u16 = r.read_u16(data)?
+                let descriptor_index: u16 = r.read_u16(data)?
+                entries.push(.NameAndType { name_index, descriptor_index })
+                cp_ix = cp_ix + 1u64
+            },
+            15u8 => {
+                if major_version < 51u16 {
+                    fail .InvalidConstantTag { tag, cp_index: idx_u16, major: major_version }
+                }
+                let kind_byte: u8 = r.read_u8(data)?
+                let reference_kind: ReferenceKind = ReferenceKind.from_u8(kind_byte, idx_u16)?
+                let reference_index: u16 = r.read_u16(data)?
+                entries.push(.MethodHandle { reference_kind, reference_index })
+                cp_ix = cp_ix + 1u64
+            },
+            16u8 => {
+                if major_version < 51u16 {
+                    fail .InvalidConstantTag { tag, cp_index: idx_u16, major: major_version }
+                }
+                let descriptor_index: u16 = r.read_u16(data)?
+                entries.push(.MethodType { descriptor_index })
+                cp_ix = cp_ix + 1u64
+            },
+            17u8 => {
+                if major_version < 55u16 {
+                    fail .InvalidConstantTag { tag, cp_index: idx_u16, major: major_version }
+                }
+                let bootstrap_method_attr_index: u16 = r.read_u16(data)?
+                let name_and_type_index: u16 = r.read_u16(data)?
+                has_dynamic = true
+                entries.push(.Dynamic { bootstrap_method_attr_index, name_and_type_index })
+                cp_ix = cp_ix + 1u64
+            },
+            18u8 => {
+                if major_version < 51u16 {
+                    fail .InvalidConstantTag { tag, cp_index: idx_u16, major: major_version }
+                }
+                let bootstrap_method_attr_index: u16 = r.read_u16(data)?
+                let name_and_type_index: u16 = r.read_u16(data)?
+                has_dynamic = true
+                entries.push(.InvokeDynamic { bootstrap_method_attr_index, name_and_type_index })
+                cp_ix = cp_ix + 1u64
+            },
+            19u8 => {
+                if major_version < 53u16 {
+                    fail .InvalidConstantTag { tag, cp_index: idx_u16, major: major_version }
+                }
+                let name_index: u16 = r.read_u16(data)?
+                entries.push(.Module { name_index })
+                cp_ix = cp_ix + 1u64
+            },
+            20u8 => {
+                if major_version < 53u16 {
+                    fail .InvalidConstantTag { tag, cp_index: idx_u16, major: major_version }
+                }
+                let name_index: u16 = r.read_u16(data)?
+                entries.push(.Package { name_index })
+                cp_ix = cp_ix + 1u64
+            },
+            _ => fail .InvalidConstantTag { tag, cp_index: idx_u16, major: major_version },
+        }
+    }
+
+    let cp: ConstantPool = ConstantPool { entries, decoded_utf8, has_dynamic }
+    validate_constant_pool(cp, data, major_version)?
+    cp
+}
+
+priv fn validate_constant_pool(cp: ConstantPool, data: [u8], major_version: u16) fails { ParseError } {
+    let n: u64 = cp.entries.len()
+    let i: u64 = 1u64
+    while i < n {
+        let self_idx: u16 = i.to_u16()
+        let entry: ConstantEntry = cp.entries[i]
+        match entry {
+            .Zero | .Unused | .Utf8 { .. } | .Utf8Bytes { .. }
+            | .Integer(_) | .Float(_) | .Long(_) | .Double(_) => (),
+
+            .Class { name_index } => {
+                check_ref_index(self_idx, name_index, n)?
+                let name_b: [u8] = cp.utf8_bytes(name_index, data)?
+                if !is_binary_name_bytes(name_b) && !is_array_descriptor_bytes(name_b) {
+                    fail .InvalidName { at: i }
+                }
+            },
+
+            .String { string_index } => {
+                check_ref_index(self_idx, string_index, n)?
+                let target: ConstantEntry = cp.entries[string_index.to_u64()]
+                if !(target is .Utf8 { .. } | .Utf8Bytes { .. }) {
+                    fail .InvalidConstantType {
+                        index: string_index,
+                        expected_tag: CP_TAG_UTF8,
+                        got_tag: target.tag(),
+                    }
+                }
+            },
+
+            .Fieldref { class_index, name_and_type_index } => {
+                check_ref_index(self_idx, class_index, n)?
+                check_ref_index(self_idx, name_and_type_index, n)?
+                cp.expect_class(class_index)?
+                let nt: ConstantEntry = cp.entries[name_and_type_index.to_u64()]
+                match nt {
+                    .NameAndType { descriptor_index, .. } => {
+                        let desc_b: [u8] = cp.utf8_bytes(descriptor_index, data)?
+                        if !is_field_descriptor_bytes(desc_b) {
+                            fail .InvalidDescriptor { at: i }
+                        }
+                    },
+                    _ => fail .InvalidConstantType {
+                        index: name_and_type_index,
+                        expected_tag: CP_TAG_NAME_AND_TYPE,
+                        got_tag: nt.tag(),
+                    },
+                }
+            },
+
+            .Methodref { class_index, name_and_type_index }
+            | .InterfaceMethodref { class_index, name_and_type_index } => {
+                check_ref_index(self_idx, class_index, n)?
+                check_ref_index(self_idx, name_and_type_index, n)?
+                cp.expect_class(class_index)?
+                let nt: ConstantEntry = cp.entries[name_and_type_index.to_u64()]
+                match nt {
+                    .NameAndType { descriptor_index, .. } => {
+                        let desc_b: [u8] = cp.utf8_bytes(descriptor_index, data)?
+                        if !is_method_descriptor_bytes(desc_b) {
+                            fail .InvalidDescriptor { at: i }
+                        }
+                    },
+                    _ => fail .InvalidConstantType {
+                        index: name_and_type_index,
+                        expected_tag: CP_TAG_NAME_AND_TYPE,
+                        got_tag: nt.tag(),
+                    },
+                }
+            },
+
+            .NameAndType { name_index, descriptor_index } => {
+                check_ref_index(self_idx, name_index, n)?
+                check_ref_index(self_idx, descriptor_index, n)?
+                let name_b: [u8] = cp.utf8_bytes(name_index, data)?
+                if !is_unqualified_name_bytes(name_b) && !is_unqualified_method_name_bytes(name_b, .AllowInit) {
+                    fail .InvalidName { at: i }
+                }
+                // Descriptor must be valid UTF-8 (not Utf8Bytes; cafebabe issue #61).
+                cp.expect_utf8(descriptor_index)?
+            },
+
+            .MethodHandle { reference_kind, reference_index } => {
+                check_ref_index(self_idx, reference_index, n)?
+                let target: ConstantEntry = cp.entries[reference_index.to_u64()]
+                let ok: bool = match reference_kind {
+                    .GetField | .GetStatic | .PutField | .PutStatic => target is .Fieldref { .. },
+                    .InvokeVirtual | .NewInvokeSpecial => target is .Methodref { .. },
+                    .InvokeStatic | .InvokeSpecial => {
+                        if major_version < 52u16 {
+                            target is .Methodref { .. }
+                        } else {
+                            target is .Methodref { .. } | .InterfaceMethodref { .. }
+                        }
+                    },
+                    .InvokeInterface => target is .InterfaceMethodref { .. },
+                }
+                if !ok {
+                    fail .InvalidConstantType {
+                        index: reference_index,
+                        expected_tag: CP_TAG_METHODREF,
+                        got_tag: target.tag(),
+                    }
+                }
+            },
+
+            .MethodType { descriptor_index } => {
+                check_ref_index(self_idx, descriptor_index, n)?
+                let desc_b: [u8] = cp.utf8_bytes(descriptor_index, data)?
+                if !is_method_descriptor_bytes(desc_b) {
+                    fail .InvalidDescriptor { at: i }
+                }
+            },
+
+            .Dynamic { name_and_type_index, .. } => {
+                check_ref_index(self_idx, name_and_type_index, n)?
+                let nt: ConstantEntry = cp.entries[name_and_type_index.to_u64()]
+                match nt {
+                    .NameAndType { descriptor_index, .. } => {
+                        let desc_b: [u8] = cp.utf8_bytes(descriptor_index, data)?
+                        if !is_field_descriptor_bytes(desc_b) {
+                            fail .InvalidDescriptor { at: i }
+                        }
+                    },
+                    _ => fail .InvalidConstantType {
+                        index: name_and_type_index,
+                        expected_tag: CP_TAG_NAME_AND_TYPE,
+                        got_tag: nt.tag(),
+                    },
+                }
+            },
+
+            .InvokeDynamic { name_and_type_index, .. } => {
+                check_ref_index(self_idx, name_and_type_index, n)?
+                let nt: ConstantEntry = cp.entries[name_and_type_index.to_u64()]
+                match nt {
+                    .NameAndType { descriptor_index, .. } => {
+                        let desc_b: [u8] = cp.utf8_bytes(descriptor_index, data)?
+                        if !is_method_descriptor_bytes(desc_b) {
+                            fail .InvalidDescriptor { at: i }
+                        }
+                    },
+                    _ => fail .InvalidConstantType {
+                        index: name_and_type_index,
+                        expected_tag: CP_TAG_NAME_AND_TYPE,
+                        got_tag: nt.tag(),
+                    },
+                }
+            },
+
+            .Module { name_index } => {
+                check_ref_index(self_idx, name_index, n)?
+                let name_b: [u8] = cp.utf8_bytes(name_index, data)?
+                if !is_module_name_bytes(name_b) {
+                    fail .InvalidName { at: i }
+                }
+            },
+
+            .Package { name_index } => {
+                check_ref_index(self_idx, name_index, n)?
+                let name_b: [u8] = cp.utf8_bytes(name_index, data)?
+                if !is_binary_name_bytes(name_b) {
+                    fail .InvalidName { at: i }
+                }
+            },
+        }
+        i = i + 1u64
+    }
+}
